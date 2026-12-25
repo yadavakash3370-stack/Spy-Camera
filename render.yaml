@@ -2,8 +2,18 @@ services:
   - type: web
     name: telegram-camera-bot
     runtime: python
-    buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn web_app:app
+    plan: free
+    buildCommand: pip install --no-cache-dir -r requirements.txt
+    # --workers 1 zaroori hai: bot polling ek hi process mein chalta hai.
+    # --threads 8: Telegram API calls (photo bhejna) background mein hoti hain, web requests atakti nahi.
+    startCommand: gunicorn --workers 1 --threads 8 --timeout 120 --bind 0.0.0.0:$PORT web_app:app
+    healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: BOT_TOKEN
+        sync: false
+      - key: WEBHOOK_URL
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true

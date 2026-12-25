@@ -1,232 +1,585 @@
 """
-Telegram Camera Bot
-===================
+Telegram Camera Bot - core logic (Flask se independent)
+=========================================================
 Bot jo user ki photo receive karta hai, unique link generate karta hai,
 aur link ke through camera se photos capture karke wapas bhejta hai.
 
 Flow:
 1. User A sends photo to bot
 2. Bot generates unique link
-3. User B opens link → auto camera permission → 20 photos captured
+3. User B opens link → camera permission → 20 photos captured
 4. Photos sent to User A via bot
+
+Is file mein:
+- Telegram command handlers (/start, /help, /status, photo handler)
+- build_application()  -> python-telegram-bot Application (sirf build karta hai)
+- BotService           -> bot ko background thread mein safely start/stop karta hai
+
+NOTE: python-telegram-bot 21.x mein saare Bot methods async hote hain. Pehle code
+`bot.send_message(...)` / `bot.send_media_group(...)` ko bina await kiye call karta tha,
+isliye photos kabhi deliver nahi hoti thi. Ab sab kuch ek dedicated event loop
+(`BotService`) ke through await hota hai.
 """
 
-import os
-import uuid
 import asyncio
-from datetime import datetime
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+import io
+import logging
+import os
+import threading
+import uuid
+from datetime import datetime, timedelta
+
+import httpx
+from telegram import InputFile, InputMediaPhoto, Update
+from telegram.error import Conflict, InvalidToken, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
+    ContextTypes,
     MessageHandler,
     filters,
-    ContextTypes,
-    CallbackQueryHandler,
 )
-from flask import Flask, render_template, request, jsonify
-import requests
 
-# ============ CONFIGURATION ============
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "https://your-app.onrender.com")
-DATABASE = {}  # Simple in-memory database
+import config
 
-# ============ FLASK APP ============
-flask_app = Flask(__name__)
+logger = logging.getLogger("telegram_camera_bot")
 
-@flask_app.route("/")
-def home():
-    return "🤖 Telegram Camera Bot is running!"
+PHOTO_COUNT = 20  # camera page jitni photos capture karta hai
 
-@flask_app.route("/cam/<unique_id>")
-def camera_page(unique_id):
-    """Camera capture page render karta hai"""
-    if unique_id not in DATABASE:
-        return "❌ Invalid or expired link", 404
-    
-    data = DATABASE[unique_id]
-    data["status"] = "camera_opened"
-    
-    return render_template("camera.html", unique_id=unique_id, photo=data.get("photo"))
+CONFLICT_MESSAGE = (
+    "Telegram ne 'Conflict 409: terminated by other getUpdates request' diya - "
+    "is BOT_TOKEN se bot EK SE ZYADA jagah chal raha hai (jaise doosra Render service ya "
+    "aapke laptop par `python bot.py`). Jab tak dono chalenge, /start ka reply nahi aayega. "
+    "Doosri jagah wala bot band karein, phir Render service ko Restart karein."
+)
 
-@flask_app.route("/upload", methods=["POST"])
-def upload_photos():
-    """Photos receive karta hai aur Telegram pe bhejta hai"""
-    try:
-        data = request.json
-        unique_id = data.get("unique_id")
-        photos = data.get("photos", [])
-        
-        if unique_id not in DATABASE:
-            return jsonify({"error": "Invalid ID"}), 400
-        
-        if len(photos) == 0:
-            return jsonify({"error": "No photos received"}), 400
-        
-        # Store photos in database
-        DATABASE[unique_id]["photos"] = photos
-        DATABASE[unique_id]["status"] = "photos_received"
-        DATABASE[unique_id]["received_at"] = datetime.now().isoformat()
-        
-        # Send photos to original user via bot
-        asyncio.run(send_photos_to_user(unique_id))
-        
-        return jsonify({"success": True, "count": len(photos)})
-    
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+WELCOME_TEXT = (
+    "🤖 *Welcome to Camera Capture Bot!*\n\n"
+    "1️⃣ Send me a photo\n"
+    "2️⃣ I'll generate a unique link\n"
+    "3️⃣ Share that link with anyone\n"
+    "4️⃣ They open it → camera permission → photos captured → you get them!\n\n"
+    "⚠️ *Note:* Link expires in {expiry} minutes.\n\n"
+    "Type /help for details."
+)
 
-async def send_photos_to_user(unique_id):
-    """Photos ko original user ko Telegram pe bhejta hai"""
-    data = DATABASE.get(unique_id)
-    if not data:
-        return
-    
-    user_id = data["user_id"]
-    photos = data.get("photos", [])
-    
-    if not photos:
-        return
-    
-    # Create bot instance
-    bot = Application.builder().token(BOT_TOKEN).build()
-    
-    # Send message
-    await bot.bot.send_message(
-        chat_id=user_id,
-        text=f"📸 *{len(photos)} photos captured!*\n\nOriginal photo aapne bheji thi. Ab captured photos dekhiye:",
-        parse_mode="Markdown"
-    )
-    
-    # Send photos as media group (max 10 per group)
-    media_group = []
-    for i, photo in enumerate(photos):
-        media_group.append({
-            "type": "photo",
-            "media": photo,
-            "caption": f"Photo {i+1}/{len(photos)}" if i == 0 else None
-        })
-        
-        # Send in batches of 10
-        if len(media_group) == 10 or i == len(photos) - 1:
-            try:
-                await bot.bot.send_media_group(
-                    chat_id=user_id,
-                    media=media_group
-                )
-            except Exception as e:
-                print(f"Error sending media group: {e}")
-            media_group = []
-    
-    # Cleanup
-    DATABASE[unique_id]["status"] = "completed"
+HELP_TEXT = (
+    "📖 *How to use:*\n\n"
+    "1️⃣ Send any photo to me\n"
+    "2️⃣ I'll give you a unique link\n"
+    "3️⃣ Send that link to anyone\n"
+    "4️⃣ They open it → allow camera → {count} photos captured\n"
+    "5️⃣ Photos automatically come back to you!\n\n"
+    "⚠️ *Important:*\n"
+    "• Link expires in {expiry} minutes\n"
+    "• Camera permission is required\n"
+    "• Photos are sent directly via Telegram\n\n"
+    "Type /start to begin!"
+)
+
+
+# ============ HELPERS ============
+
+def generate_unique_id() -> str:
+    """Unique ID generate karta hai (8 chars, URL-safe)."""
+    return uuid.uuid4().hex[:8]
+
+
+def create_link_record(user_id, user_name, photo_url=None):
+    """
+    Naya unique link record banata hai aur SHARED store (config.LINKS) mein daalta hai.
+    Returns: (link, unique_id)
+    """
+    unique_id = generate_unique_id()
+    now = datetime.now()
+
+    with config.LINKS_LOCK:
+        config.cleanup_expired_links()
+        config.LINKS[unique_id] = {
+            "user_id": user_id,
+            "user_name": user_name,
+            "created_at": now.isoformat(),
+            "expires_at": (now + timedelta(minutes=config.LINK_EXPIRY_MINUTES)).isoformat(),
+            "status": "link_generated",
+            "photos": [],
+            "photo": photo_url,
+        }
+
+    link = f"{config.web_base_url()}/cam/{unique_id}"
+    return link, unique_id
+
 
 # ============ TELEGRAM BOT HANDLERS ============
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Start command handler"""
+    """/start command handler"""
+    if not update.message:
+        return
     await update.message.reply_text(
-        "🤖 *Welcome to Camera Capture Bot!*\n\n"
-        "1️⃣ Send me a photo\n"
-        "2️⃣ I'll generate a unique link\n"
-        "3️⃣ Share that link with anyone\n"
-        "4️⃣ They open it → camera permission → photos captured → you get them!\n\n"
-        "⚠️ *Note:* Link expires in 10 minutes.",
-        parse_mode="Markdown"
+        WELCOME_TEXT.format(expiry=config.LINK_EXPIRY_MINUTES),
+        parse_mode="Markdown",
     )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/help command handler"""
+    if not update.message:
+        return
+    await update.message.reply_text(
+        HELP_TEXT.format(expiry=config.LINK_EXPIRY_MINUTES, count=PHOTO_COUNT),
+        parse_mode="Markdown",
+    )
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/status - bot zinda hai ya nahi, user ko batao"""
+    if not update.message:
+        return
+    base = config.web_base_url()
+    where = "WEBHOOK_URL se" if config.WEBHOOK_URL else (
+        "Render URL se" if config._clean(os.environ.get("RENDER_EXTERNAL_URL"))
+        else "localhost (WEBHOOK_URL set nahi hai!)"
+    )
+    await update.message.reply_text(
+        "✅ Bot chal raha hai!\n"
+        f"🔗 Link base: {base} ({where})\n"
+        f"⏰ Link expiry: {config.LINK_EXPIRY_MINUTES} minutes",
+    )
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Koi normal text aaye to batao kya karna hai (bot khamosh nahi rahega)."""
+    if not update.message or not update.effective_user:
+        return
+    await update.message.reply_text(
+        "📷 Mujhe ek photo bhejiye, main aapke liye ek unique link bana dunga.\n"
+        "Details ke liye /help type karein.",
+    )
+
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Photo receive handler"""
+    if not update.message or not update.effective_user or not update.message.photo:
+        return
+
     user = update.effective_user
-    user_id = user.id
-    
-    # Generate unique ID
-    unique_id = str(uuid.uuid4())[:8]
-    
-    # Get the photo file
     photo = update.message.photo[-1]
-    file = await context.bot.get_file(photo.file_id)
-    
-    # Store in database
-    DATABASE[unique_id] = {
-        "user_id": user_id,
-        "user_name": user.full_name,
-        "created_at": datetime.now().isoformat(),
-        "status": "link_generated",
-        "photos": [],
-        "photo": file.file_path
-    }
-    
-    # Create link
-    link = f"{WEBHOOK_URL}/cam/{unique_id}"
-    
-    # Create inline keyboard
-    keyboard = [
-        [InlineKeyboardButton("🔗 Copy Link", url=link)],
-        [InlineKeyboardButton("📤 Share Link", switch_inline_query=link)]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    # Send link
+
+    try:
+        file = await context.bot.get_file(photo.file_id)
+        photo_url = file.file_path  # Telegram CDN URL (1 hour valid)
+    except TelegramError:
+        logger.exception("get_file failed")
+        photo_url = None
+
+    link, unique_id = create_link_record(user.id, user.full_name, photo_url)
+
     await update.message.reply_text(
-        f"✅ *Photo received!*\n\n"
+        "✅ *Photo received!*\n\n"
         f"🔗 *Your unique link:*\n`{link}`\n\n"
-        f"⏰ *Expires in:* 10 minutes\n"
-        f"📸 *Flow:* Link kholega → Camera permission → 20 photos → Aapko mil jaayengi\n\n"
-        f"*Share this link with anyone:*",
+        f"⏰ *Expires in:* {config.LINK_EXPIRY_MINUTES} minutes\n"
+        f"📸 *Flow:* Link kholega → Camera permission → {PHOTO_COUNT} photos → Aapko mil jaayengi\n\n"
+        "*Share this link with anyone:*\n"
+        "_(Copy button link ko copy karta hai, tap karne se link khul jaayega - isliye link khud mat kholna.)_",
         parse_mode="Markdown",
-        reply_markup=reply_markup
+    )
+    logger.info("Link %s created for user %s", unique_id, user.id)
+
+
+async def error_handler(update, context: ContextTypes.DEFAULT_TYPE):
+    """Error handler - har exception log hoti hai (Render logs mein dikhegi)."""
+    if isinstance(context.error, Conflict):
+        logger.error("❌ %s", CONFLICT_MESSAGE)
+        return
+    logger.error("Handler error while processing update %s", update, exc_info=context.error)
+
+
+# ============ APPLICATION ============
+
+def build_application():
+    """Handlers ke saath python-telegram-bot Application banata hai (initialize nahi karta)."""
+    builder = Application.builder().token(config.BOT_TOKEN)
+    # Tests ke liye: fake Telegram server (normal mein None = asli api.telegram.org)
+    if config.TELEGRAM_API_BASE_URL:
+        builder = builder.base_url(config.TELEGRAM_API_BASE_URL)
+    if config.TELEGRAM_FILE_BASE_URL:
+        builder = builder.base_file_url(config.TELEGRAM_FILE_BASE_URL)
+    application = builder.build()
+
+    # IMPORTANT: python-telegram-bot 21 mein CommandHandler ka default filter
+    # `filters.UpdateType.MESSAGES` hai (sirf channel posts!). Isliye pehle /start par
+    # koi reply nahi aata tha. filters.ALL se normal private/group messages bhi match hote hain.
+    application.add_handler(CommandHandler("start", start_command, filters=filters.ALL))
+    application.add_handler(CommandHandler("help", help_command, filters=filters.ALL))
+    application.add_handler(CommandHandler("status", status_command, filters=filters.ALL))
+    application.add_handler(MessageHandler(filters.PHOTO, photo_handler))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    application.add_error_handler(error_handler)
+
+    return application
+
+
+async def prepare_polling(application):
+    """
+    Polling shuru karne se pehle:
+    - jo webhook pehle se set ho use hatao (warna Telegram polling updates nahi deta!)
+    - application (bot + updater) initialize karo aur token check karo (get_me)
+    """
+    await application.initialize()  # Bot aur Updater dono initialize hote hain
+    await application.bot.delete_webhook(drop_pending_updates=False)
+    me = await application.bot.get_me()
+    logger.info("🤖 Telegram bot @%s (%s) ready - polling shuru", me.username, me.first_name)
+    return me
+
+
+# ============ PHOTOS -> TELEGRAM ============
+
+async def _download_photo(url):
+    """Telegram CDN URL se photo bytes download karta hai (camera page ke liye)."""
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.get(url)
+        response.raise_for_status()
+        return response.content
+
+
+async def fetch_photo_bytes(url):
+    return await _download_photo(url)
+
+
+async def send_photos_to_user(unique_id):
+    """
+    Captured photos ko original user ko Telegram pe bhejta hai.
+    `BotService` ke event loop par chalta hai. Returns: kitni photos bheji gayi.
+    """
+    data = config.get_link(unique_id)
+    if not data:
+        logger.warning("send_photos: link %s nahi mila (expired?)", unique_id)
+        return 0
+
+    user_id = data["user_id"]
+    photos = data.get("photos") or []
+    if not photos:
+        return 0
+
+    from web_app import get_bot  # late import (circular import se bachne ke liye)
+
+    service = get_bot()
+    if service is None or not service.running or service.application is None:
+        raise RuntimeError("Bot abhi Telegram se connected nahi hai, photos baad mein bhejne ki koshish karein")
+
+    bot = service.application.bot
+
+    await bot.send_message(
+        chat_id=user_id,
+        text=f"📸 {len(photos)} photos captured!\n\nCaptured photos:",
     )
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Help command handler"""
-    await update.message.reply_text(
-        "📖 *How to use:*\n\n"
-        "1️⃣ Send any photo to me\n"
-        "2️⃣ I'll give you a unique link\n"
-        "3️⃣ Send that link to anyone\n"
-        "4️⃣ They open it → allow camera → 20 photos captured\n"
-        "5️⃣ Photos automatically come back to you!\n\n"
-        "⚠️ *Important:*\n"
-        "• Link expires in 10 minutes\n"
-        "• Camera permission is required\n"
-        "• Photos are sent directly via Telegram\n\n"
-        "Type /start to begin!",
-        parse_mode="Markdown"
-    )
+    sent = 0
+    # Telegram media group mein max 10 photos
+    for start in range(0, len(photos), 10):
+        batch = photos[start:start + 10]
+        media = [
+            InputMediaPhoto(
+                media=InputFile(io.BytesIO(raw), filename=f"photo_{start + i + 1}.jpg"),
+            )
+            for i, raw in enumerate(batch)
+        ]
+        try:
+            await bot.send_media_group(chat_id=user_id, media=media)
+            sent += len(batch)
+        except TelegramError:
+            logger.exception("send_media_group failed (batch starting %d)", start)
+            # Fallback: ek-ek karke bhejo
+            for i, raw in enumerate(batch):
+                try:
+                    await bot.send_photo(
+                        chat_id=user_id,
+                        photo=InputFile(io.BytesIO(raw), filename=f"photo_{start + i + 1}.jpg"),
+                    )
+                    sent += 1
+                except TelegramError:
+                    logger.exception("send_photo failed (#%d)", start + i + 1)
 
-async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Error handler"""
-    print(f"Error: {context.error}")
+    with config.LINKS_LOCK:
+        if unique_id in config.LINKS:
+            config.LINKS[unique_id]["status"] = "completed"
+            config.LINKS[unique_id]["sent_count"] = sent
 
-# ============ MAIN ============
+    logger.info("✅ %d/%d photos sent for link %s", sent, len(photos), unique_id)
+    return sent
+
+
+# ============ BOT SERVICE (background thread + dedicated event loop) ============
+
+class BotService:
+    """
+    Telegram bot ko ek background thread mein chalata hai jiska APNA event loop hota hai.
+
+    Pehle code `application.run_polling()` ko normal thread mein call karta tha - Python 3.10+
+    mein naye thread mein event loop nahi hota, isliye turant
+    "RuntimeError: There is no current event loop in thread" se mar jata tha aur
+    /start par kabhi reply nahi aata tha. Render web service par bot shuru hote hi mar jata tha.
+
+    Ye class:
+    - naya event loop banata hai aur set karta hai
+    - webhook delete karke polling start karta hai
+    - galat token / Telegram Conflict par clear message deta hai aur web service ko crash nahi hone deta
+    - shutdown bounded hai (kabhi hang nahi hota), isliye restart bhi hamesha ho sakta hai
+    - web app ko `run_coroutine()` deta hai jisse Flask threads bot ko use kar sakte hain
+    """
+
+    def __init__(self, token):
+        self.token = token
+        self.application: Application = None
+        self.loop: asyncio.AbstractEventLoop = None
+        self.running = False
+        self.state = "starting"   # starting | running | error | stopped
+        self.last_error: str = None
+        self.bot_username: str = None
+        self._thread: threading.Thread = None
+        self._started = threading.Event()          # start() isi par return hota hai
+        self._stop_event: asyncio.Event = None     # loop ke andar; set hote hi bot band hota hai
+        self._fatal_message: str = None            # fatal polling error (Conflict / InvalidToken)
+        self._last_polling_error: str = None       # temporary network error (PTB retry karta hai)
+        self._warned_errors = set()
+
+    # ---- lifecycle ----
+
+    def start(self, wait_timeout=20):
+        """Bot background thread mein start karta hai aur 'running'/'error' hone tak wait karta hai."""
+        if self._thread and self._thread.is_alive():
+            return
+        self._started.clear()
+        self._thread = threading.Thread(target=self._run, name="telegram-bot", daemon=True)
+        self._thread.start()
+        self._started.wait(timeout=wait_timeout)
+        if self.state == "starting":
+            logger.warning("⚠️ Bot ko start hone mein %.0fs se zyada lag rahe hain - background mein try ho raha hai", wait_timeout)
+
+    def _run(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self.loop = loop
+        try:
+            loop.run_until_complete(self._serve())
+        finally:
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            finally:
+                loop.close()
+                self.running = False
+                self._started.set()  # kisi bhi haal mein start() ko atakne mat do
+                if self.state != "error":
+                    self.state = "stopped"
+
+    async def _serve(self):
+        self._stop_event = asyncio.Event()
+        try:
+            application = build_application()
+            self.application = application
+            me = await prepare_polling(application)
+        except InvalidToken:
+            self._fail(
+                "BOT_TOKEN galat hai (Telegram ne 'Unauthorized: Invalid token' bola). "
+                "Render → service → Environment mein BotFather wala token dobara paste karein."
+            )
+            return
+        except TelegramError as exc:
+            self._fail(f"Telegram se connect nahi ho paaya: {exc}")
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Bot start failed")
+            self._fail(f"Bot start nahi ho paaya: {exc}")
+            return
+
+        self.bot_username = me.username
+        try:
+            await application.updater.start_polling(
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+                error_callback=self._on_polling_error,
+            )
+            await application.start()
+        except InvalidToken:
+            self._fail(
+                "BOT_TOKEN galat hai. Render → service → Environment mein BotFather wala token dobara paste karein."
+            )
+            await self._shutdown_quietly()
+            return
+        except Conflict:
+            self._fail(CONFLICT_MESSAGE)
+            await self._shutdown_quietly()
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Polling start failed")
+            self._fail(f"Polling start nahi ho paaya: {exc}")
+            await self._shutdown_quietly()
+            return
+
+        self.running = True
+        self.state = "running"
+        self._started.set()
+        logger.info("🤖 Bot @%s polling chal rahi hai - Telegram par /start bhej kar dekhein", me.username)
+
+        # Bot ko zinda rakho jab tak stop() na bole (ya koi fatal polling error na aa jaye)
+        try:
+            await self._stop_event.wait()
+            if self._fatal_message:
+                # Bot updates le hi nahi raha - user ko saaf batao
+                self._fail(self._fatal_message)
+        finally:
+            await self._shutdown_quietly()
+
+    def _on_polling_error(self, error: TelegramError):
+        """
+        Polling ke dauraan aayi errors (PTB ke background loop se call hota hai).
+
+        Conflict 409 ka matlab: isi BOT_TOKEN se bot kahin aur bhi chal raha hai. Aise mein
+        Telegram is instance ko updates deta hi nahi - bot "running" dikhta hai par /start ka
+        reply kabhi nahi aata. Isliye ise pakad kar bot ko 'error' state mein laate hain.
+        """
+        if isinstance(error, Conflict):
+            if self._fatal_message is None:
+                self._fatal_message = CONFLICT_MESSAGE   # pehle set karo (loop turant jaag jayega)
+                self._request_stop()
+            return
+        if isinstance(error, InvalidToken):
+            if self._fatal_message is None:
+                self._fatal_message = (
+                    "BOT_TOKEN galat ho gaya hai (Telegram: Invalid token). "
+                    "Render → Environment mein token check karein."
+                )
+                self._request_stop()
+            return
+        # Network / temporary error: PTB khud retry karta hai, hum sirf status mein dikhate hain
+        message = str(error)
+        self._last_polling_error = message
+        if message not in self._warned_errors:  # log spam se bachne ke liye ek baar
+            self._warned_errors.add(message)
+            logger.warning("⚠️ Telegram polling error (retry ho raha hai): %s", message)
+
+    def _request_stop(self):
+        if self._stop_event is not None and self.loop is not None:
+            try:
+                self.loop.call_soon_threadsafe(self._stop_event.set)
+            except RuntimeError:
+                pass
+
+    async def _shutdown_quietly(self):
+        """
+        Bot ko theek se band karo: updater -> application -> bot.
+        Har step bounded hai, taaki shutdown kabhi hang na kare (warna restart bhi hang hota).
+        """
+        app = self.application
+        if app is None:
+            return
+        if app.updater is not None and app.updater.running:
+            try:
+                await asyncio.wait_for(app.updater.stop(), timeout=5)
+            except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+                # Timeout tab aata hai jab Telegram conflict/network ki wajah se offset report nahi ho paata
+                logger.warning("Updater stop theek se nahi hua (%s) - zabardasti band kar raha hoon", exc or "timeout")
+                try:
+                    app.updater._running = False  # noqa: SLF001 (PTB ka internal flag)
+                except Exception:  # noqa: BLE001
+                    pass
+        if app.running:
+            try:
+                await asyncio.wait_for(app.stop(), timeout=5)
+            except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+                logger.warning("Application stop theek se nahi hua (%s) - zabardisti band kar raha hoon", exc or "timeout")
+                try:
+                    app.running = False
+                except Exception:  # noqa: BLE001
+                    pass
+        if getattr(app, "_initialized", False):  # PTB 21 mein public `initialized` property nahi hai
+            try:
+                await asyncio.wait_for(app.shutdown(), timeout=5)
+            except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
+                logger.warning("Bot shutdown theek se nahi hua (%s)", exc or "timeout")
+
+    def _fail(self, message: str):
+        self.running = False
+        self.state = "error"
+        self.last_error = message
+        self._started.set()
+        logger.error("❌ %s", message)
+
+    def stop(self, timeout=20):
+        """
+        Bot ko band karta hai aur thread ke poori tarah khatam hone ka wait karta hai.
+        Returns True jab bot poora band ho gaya (tabhi naya instance start karna safe hai).
+        """
+        self.running = False
+        self._request_stop()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        closed = self.loop is None or not self.loop.is_running()
+        if self._thread is not None and self._thread.is_alive():
+            closed = False
+        if closed and self.state != "error":
+            self.state = "stopped"
+        return closed
+
+    def is_alive(self):
+        return bool(self._thread and self._thread.is_alive())
+
+    # ---- web app ke liye ----
+
+    def run_coroutine(self, coro, timeout=60):
+        """Bot ke loop par coroutine chalao (Flask thread se)."""
+        if not self.loop or not self.loop.is_running():
+            coro.close()
+            raise RuntimeError("Bot ka event loop chal nahi raha")
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=timeout)
+
+    def status(self):
+        return {
+            "running": self.running,
+            "state": self.state,
+            "username": self.bot_username,
+            "error": self.last_error,
+            "last_polling_error": self._last_polling_error,
+        }
+
+
+# ============ LOCAL RUNNER ============
 
 def run_bot():
-    """Telegram bot run karta hai"""
-    application = Application.builder().token(BOT_TOKEN).build()
-    
-    # Add handlers
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(CommandHandler("help", help_command))
-    application.add_handler(MessageHandler(filters.PHOTO, photo_handler))
-    application.add_error_handler(error_handler)
-    
-    # Run bot
-    print("🤖 Bot is running...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    """
+    Standalone bot chalata hai: `python bot.py`
+    (Web service par zarurat nahi - wahan web_app.py khud bot start karta hai.)
+    """
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
-def run_flask():
-    """Flask web server run karta hai"""
-    print("🌐 Web server starting on port 5000...")
-    flask_app.run(host="0.0.0.0", port=5000, debug=False)
+    missing = config.missing_config()
+    if missing:
+        raise SystemExit(
+            f"❌ Missing environment variable(s): {', '.join(missing)}  "
+            "(.env file ya hosting dashboard mein set karein)"
+        )
+
+    application = build_application()
+
+    async def _post_init(app: Application):
+        # Purana webhook hatao warna Telegram polling updates nahi deta
+        await app.bot.delete_webhook(drop_pending_updates=False)
+        me = await app.bot.get_me()
+        logger.info("🤖 Bot @%s connected. Telegram par /start bhejein. (Ctrl+C to stop)", me.username)
+
+    application.post_init = _post_init
+
+    # NOTE: is function ko HAMESHA main thread se hi call karein (`python bot.py`).
+    # Background thread ke liye BotService.start() use hota hai.
+    application.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+
 
 if __name__ == "__main__":
-    import threading
-    
-    # Run Flask in separate thread
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
-    
-    # Run bot in main thread
     run_bot()

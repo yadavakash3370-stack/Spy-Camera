@@ -1,305 +1,449 @@
 """
 Telegram Camera Bot - Web Application
 =====================================
-Flask web server jo camera page serve karta hai aur photos receive karta hai.
+Ek hi process mein:
+1. Flask web server - camera page serve karta hai aur photos receive karta hai
+2. Telegram bot - background thread + apna event loop (BotService), polling mode
 
 Setup:
-1. .env file mein BOT_TOKEN aur WEBHOOK_URL daalo
+1. Environment variables: BOT_TOKEN (zaroori), WEBHOOK_URL (optional), SECRET_KEY (optional)
 2. pip install -r requirements.txt
-3. gunicorn web_app:app (production)
-   ya python web_app.py (development)
+3. Production (Render):  gunicorn --workers 1 --threads 8 --bind 0.0.0.0:$PORT web_app:app
+   Development:          python web_app.py
+
+Render par sirf EK web service chalani hai (render.yaml isi ke liye hai).
+Agar bot do jagah chalega (2 Render services / local + Render) to Telegram
+"Conflict: terminated by other getUpdates request" deta hai aur bot reply karna band kar deta hai.
 """
 
-import os
-import uuid
 import asyncio
+import base64
+import binascii
+import logging
+import os
 import threading
-from datetime import datetime, timedelta
-from flask import Flask, render_template, request, jsonify, session
-from telegram import Bot
-from telegram.error import TelegramError
+import time
+from datetime import datetime
 
-# ============ CONFIGURATION ============
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "https://your-app.onrender.com")
-DATABASE = {}  # Simple in-memory database
-LINK_EXPIRY_MINUTES = 10
+from flask import Flask, Response, jsonify, request
+from markupsafe import escape
+
+import config
+from bot import PHOTO_COUNT, BotService, create_link_record, fetch_photo_bytes, send_photos_to_user
+
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+# httpx har Telegram request par INFO log karta hai (har second ek "getUpdates 200") - logs bhar jaate hain
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger("telegram_camera_bot")
+
+MAX_PHOTOS_PER_UPLOAD = 30
 
 # ============ FLASK APP ============
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "your-secret-key-here")
+app.secret_key = config.SECRET_KEY
 
-# ============ DATABASE HELPERS ============
 
-def cleanup_expired_links():
-    """Purane links ko cleanup karta hai"""
-    now = datetime.now()
-    expired = []
-    
-    for unique_id, data in DATABASE.items():
-        created_at = datetime.fromisoformat(data["created_at"])
-        if now - created_at > timedelta(minutes=LINK_EXPIRY_MINUTES):
-            expired.append(unique_id)
-    
-    for unique_id in expired:
-        del DATABASE[unique_id]
-    
-    if expired:
-        print(f"🧹 Cleaned up {len(expired)} expired links")
+# ============ BOT (single instance, started once) ============
+_bot_service = None
+_bot_lock = threading.Lock()
+_bot_disabled = os.environ.get("DISABLE_BOT", "").strip().lower() in ("1", "true", "yes")
 
-def generate_unique_id():
-    """Unique ID generate karta hai"""
-    return str(uuid.uuid4())[:8]
+
+def get_bot():
+    return _bot_service
+
+
+def get_bot_status():
+    if _bot_disabled:
+        return {"running": False, "state": "disabled", "username": None, "error": "DISABLE_BOT set hai"}
+    if _bot_service is None:
+        return {"running": False, "state": "not_started", "error": None}
+    return _bot_service.status()
+
+
+def start_bot():
+    """Bot ko ek hi baar start karta hai (dobara call karne se doosra instance nahi banega)."""
+    global _bot_service
+    with _bot_lock:
+        if _bot_service is not None or _bot_disabled:
+            return _bot_service
+
+        missing = config.missing_config()
+        if missing:
+            logger.error(
+                "❌ Environment variable(s) missing: %s. "
+                "Render → service → Environment mein BOT_TOKEN set karein. Bot start NAHI hoga.",
+                ", ".join(missing),
+            )
+            service = BotService(config.BOT_TOKEN)
+            service.state = "error"
+            service.last_error = f"Environment variable(s) missing: {', '.join(missing)}"
+            _bot_service = service
+            return _bot_service
+
+        logger.info("🔗 Link base URL: %s", config.web_base_url())
+        _bot_service = BotService(config.BOT_TOKEN)
+        _bot_service.start()
+        return _bot_service
+
+
+_RESTART_COOLDOWN_SECONDS = int(os.environ.get("BOT_RESTART_COOLDOWN") or "60")
+_last_restart_attempt = 0.0
+_restart_logged = False
+
+
+def restart_bot():
+    """
+    Bot ko band karke dobara start karta hai (sirf 'error' / 'stopped' state mein).
+    Normal chal rahe bot ko nahi chhedta. Returns: restart hua ya nahi.
+    """
+    global _bot_service, _last_restart_attempt, _restart_logged
+    if _bot_disabled or config.missing_config():
+        return False
+    with _bot_lock:
+        service = _bot_service
+        if service is not None and service.state in ("starting", "running"):
+            return False
+        if service is not None:
+            # Purane instance ko POORI tarah band hone do, warna doosra polling Telegram Conflict dega
+            service.stop(timeout=15)
+            if service._thread is not None and service._thread.is_alive():
+                logger.error("Purana bot thread abhi bhi chal raha hai - restart baad mein hoga")
+                _last_restart_attempt = time.monotonic()
+                return False
+        logger.warning("Bot (re)start kar raha hoon...")
+        _restart_logged = False
+        _last_restart_attempt = time.monotonic()
+        new_service = BotService(config.BOT_TOKEN)
+        _bot_service = new_service
+        new_service.start()
+        if new_service.state == "starting":
+            # 20s mein decide nahi ho paaya - agli request par dobara dekhenge
+            new_service.state = "error"
+            new_service.last_error = "Bot start hone mein bahut time lag raha hai (Telegram/network?)"
+        return True
+
+
+def ensure_bot_started():
+    """
+    Request aane par bot zinda hai ya nahi.
+    Bot 'stopped' ho gaya ho to uthao. Agar 'error' mein hai (jaise Conflict) to thodi-thodi
+    der baad dobara koshish karo - Render free plan mein koi alag cron/service nahi hota,
+    isliye aane wale requests hi bot ko wapas laate hain (conflict khatam hote hi bot chalu).
+    """
+    if _bot_disabled:
+        return
+    if _bot_service is None:
+        start_bot()
+        return
+    state = _bot_service.state
+    if state in ("starting", "running"):
+        return
+    if _bot_service.is_alive():
+        # Purana instance abhi apna shutdown poora kar raha hai (jaise Telegram Conflict ke baad)
+        # - khatam hote hi agli request par restart ho jayega
+        return
+    global _restart_logged
+    if state == "error" and time.monotonic() - _last_restart_attempt < _RESTART_COOLDOWN_SECONDS:
+        return
+    if config.missing_config():
+        return  # token hi nahi hai - baar-baar try karne ka faayda nahi
+    if not _restart_logged:  # log spam se bachne ke liye ek baar
+        _restart_logged = True
+        logger.info("Bot '%s' state mein hai - background mein restart ki koshish hoti rahegi", state)
+    restart_bot()
+
+
+# ============ HELPERS ============
+
+def _active_links_count() -> int:
+    with config.LINKS_LOCK:
+        return len(config.LINKS)
+
+
+def decode_data_url(data_url):
+    """'data:image/jpeg;base64,....' -> bytes"""
+    if not isinstance(data_url, str) or not data_url.startswith("data:image"):
+        raise ValueError("photo data invalid hai")
+    _, encoded = data_url.split(",", 1)
+    return base64.b64decode(encoded, validate=True)
+
+
+def send_photos_in_background(unique_id):
+    service = get_bot()
+    if service is None or not service.running:
+        logger.error("Photos bheji nahi ja sakin: bot chal nahi raha (link %s)", unique_id)
+        return
+    try:
+        sent = service.run_coroutine(send_photos_to_user(unique_id), timeout=180)
+        logger.info("Background send complete: %d photos for %s", sent, unique_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("Photos bhejne mein error (link %s)", unique_id)
+
 
 # ============ ROUTES ============
 
 @app.route("/")
 def home():
-    """Home page"""
-    active_links = len(DATABASE)
+    """Home page - service + bot status"""
+    ensure_bot_started()
+    config.cleanup_expired_links()
+    bot_status = get_bot_status()
     server_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    
-    html = """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>Telegram Camera Bot</title>
-        <style>
-            body { font-family: Arial, sans-serif; text-align: center; padding: 50px; }
-            h1 { color: #0088cc; }
-            .status { background: #f0f0f0; padding: 20px; border-radius: 10px; margin: 20px; }
-        </style>
-    </head>
-    <body>
-        <h1>🤖 Telegram Camera Bot</h1>
-        <div class="status">
-            <h2>✅ Bot is running!</h2>
-            <p>Active links: """ + str(active_links) + """</p>
-            <p>Server time: """ + server_time + """</p>
-        </div>
-    </body>
-    </html>
-    """
-    return html
+
+    if bot_status["running"]:
+        username = bot_status.get("username")
+        bot_line = "✅ Telegram bot chal raha hai (polling on)"
+        if username:
+            bot_line += f' - <a href="https://t.me/{escape(username)}">@{escape(username)}</a>'
+    else:
+        bot_line = f"❌ Telegram bot chal NAHI raha ({escape(bot_status['state'])})"
+    error = bot_status.get("error")
+    error_html = f'<p style="color:#c00">⚠️ {escape(error)}</p>' if error else ""
+    health_warning = bot_status.get("last_polling_error")
+    warning_html = (
+        f'<p style="color:#a60">⚠️ Telegram connection issue: {escape(health_warning)}</p>'
+        if health_warning else ""
+    )
+
+    body = (
+        "<h1>🤖 Telegram Camera Bot</h1>"
+        f'<div class="status"><h2>{bot_line}</h2>{error_html}{warning_html}'
+        f"<p>Active links: {_active_links_count()}</p>"
+        f"<p>Link base URL: {escape(config.web_base_url())}</p>"
+        f"<p>Server time: {server_time}</p>"
+        '<p><a href="/health">/health</a></p></div>'
+    )
+    return _html_page("Telegram Camera Bot", body)
+
+
+def _html_page(title: str, body: str, extra_style: str = "") -> str:
+    """Simple HTML page (status / expired link) - saaf, escaped content ke saath."""
+    return (
+        "<!DOCTYPE html>\n<html>\n<head>\n"
+        f"<title>{escape(title)}</title>\n"
+        "<style>\n"
+        "body { font-family: Arial, sans-serif; text-align: center; padding: 50px; }\n"
+        "h1 { color: #0088cc; }\n"
+        ".status { background: #f0f0f0; padding: 20px; border-radius: 10px; margin: 20px; }\n"
+        + extra_style +
+        "</style>\n</head>\n<body>\n"
+        + body +
+        "\n</body>\n</html>"
+    )
+
+
+@app.route("/health")
+def health():
+    """Health/status JSON - Render health check aur debugging ke liye."""
+    ensure_bot_started()   # Render ka health check aata rahe to bot bhi zinda rehta hai
+    config.cleanup_expired_links()
+    bot_status = get_bot_status()
+    body = {
+        "ok": True,
+        "bot": bot_status,
+        "token_configured": not config.missing_config(),
+        "link_base_url": config.web_base_url(),
+        "active_links": _active_links_count(),
+        "server_time": datetime.now().isoformat(),
+    }
+    return jsonify(body), 200
+
 
 @app.route("/cam/<unique_id>")
 def camera_page(unique_id):
     """Camera capture page render karta hai"""
-    cleanup_expired_links()
-    
-    if unique_id not in DATABASE:
-        return """
-        <!DOCTYPE html>
-        <html>
-        <head>
-            <title>Link Expired</title>
-            <style>
-                body { font-family: Arial, sans-serif; text-align: center; padding: 50px; }
-                .error { color: #ff4444; font-size: 24px; }
-            </style>
-        </head>
-        <body>
-            <h1>❌ Link Expired or Invalid</h1>
-            <p>This link has expired or doesn't exist.</p>
-            <p>Please ask for a new link.</p>
-        </body>
-        </html>
-        """, 404
-    
-    data = DATABASE[unique_id]
-    data["status"] = "camera_opened"
-    data["opened_at"] = datetime.now().isoformat()
-    
-    return render_template("camera.html", unique_id=unique_id, photo=data.get("photo"))
+    ensure_bot_started()
+
+    data = config.get_link(unique_id)
+    if data is None:
+        expired_style = ".error { color: #ff4444; font-size: 24px; }\n"
+        return _html_page(
+            "Link Expired",
+            "<h1>❌ Link Expired or Invalid</h1>"
+            "<p>This link has expired or doesn't exist.</p>"
+            "<p>Please ask for a new link.</p>",
+            expired_style,
+        ), 404
+
+    with config.LINKS_LOCK:
+        data["status"] = "camera_opened"
+        data["opened_at"] = datetime.now().isoformat()
+
+    # Original photo hamare server ke through serve hoti hai (Telegram CDN URL 1 hour mein expire ho jata hai)
+    has_photo = bool(data.get("photo"))
+    return app.jinja_env.get_template("camera.html").render(
+        unique_id=unique_id,
+        photo=f"/photo/{unique_id}" if has_photo else "",
+        photo_count=PHOTO_COUNT,
+    )
+
+
+@app.route("/photo/<unique_id>")
+def original_photo(unique_id):
+    """User ki bheji hui original photo serve karta hai (server-side proxy)."""
+    data = config.get_link(unique_id)
+    if data is None:
+        return Response("Not found", status=404)
+
+    with config.LINKS_LOCK:
+        url = data.get("photo")
+        cached = data.get("photo_bytes")
+        cached_mime = data.get("photo_mime", "image/jpeg")
+    if cached:
+        return Response(cached, mimetype=cached_mime)
+    if not url:
+        return Response("Not found", status=404)
+
+    service = get_bot()
+    try:
+        if service is not None and service.loop is not None and service.loop.is_running():
+            content = service.run_coroutine(fetch_photo_bytes(url), timeout=30)
+        else:
+            content = asyncio.run(fetch_photo_bytes(url))
+    except Exception:  # noqa: BLE001
+        logger.exception("Original photo download failed (link %s)", unique_id)
+        return Response("Photo unavailable", status=404)
+
+    mime = "image/jpeg"
+    if content[:8].startswith(b"\x89PNG"):
+        mime = "image/png"
+    elif content[:4] == b"RIFF":
+        mime = "image/webp"
+
+    with config.LINKS_LOCK:
+        data["photo_bytes"] = content
+        data["photo_mime"] = mime
+    return Response(content, mimetype=mime)
+
 
 @app.route("/upload", methods=["POST"])
 def upload_photos():
     """Photos receive karta hai aur Telegram pe bhejta hai"""
     try:
-        cleanup_expired_links()
-        
-        data = request.json
+        data = request.get_json(silent=True) or {}
         unique_id = data.get("unique_id")
         photos = data.get("photos", [])
-        
+
         if not unique_id:
             return jsonify({"error": "Missing unique_id"}), 400
-        
-        if unique_id not in DATABASE:
+
+        link = config.get_link(unique_id)
+        if link is None:
             return jsonify({"error": "Invalid or expired link"}), 400
-        
-        if len(photos) == 0:
+
+        if not isinstance(photos, list) or len(photos) == 0:
             return jsonify({"error": "No photos received"}), 400
-        
-        # Store photos in database
-        DATABASE[unique_id]["photos"] = photos
-        DATABASE[unique_id]["status"] = "photos_received"
-        DATABASE[unique_id]["received_at"] = datetime.now().isoformat()
-        
-        # Send photos to original user via bot (async)
-        thread = threading.Thread(
-            target=send_photos_sync,
+        if len(photos) > MAX_PHOTOS_PER_UPLOAD:
+            photos = photos[:MAX_PHOTOS_PER_UPLOAD]
+
+        service = get_bot()
+        if service is None or not service.running:
+            # User ko saaf batao - warna camera page "sent successfully" dikha deta aur photos kahin nahi jaate
+            ensure_bot_started()
+            return jsonify({
+                "error": "Bot abhi Telegram se connected nahi hai, isliye photos nahi bheji ja sakin. "
+                         "Kuch der baad link refresh karke dobara try karein.",
+            }), 503
+
+        try:
+            photo_bytes = [decode_data_url(p) for p in photos]
+        except (ValueError, binascii.Error) as exc:
+            return jsonify({"error": f"Invalid photo data: {exc}"}), 400
+
+        with config.LINKS_LOCK:
+            link["photos"] = photo_bytes
+            link["status"] = "photos_received"
+            link["received_at"] = datetime.now().isoformat()
+
+        # Photos background mein Telegram pe bhejo (browser ko wait nahi karwana)
+        threading.Thread(
+            target=send_photos_in_background,
             args=(unique_id,),
-            daemon=True
-        )
-        thread.start()
-        
+            daemon=True,
+        ).start()
+
         return jsonify({
-            "success": True, 
-            "count": len(photos),
-            "message": "Photos received and being sent"
+            "success": True,
+            "count": len(photo_bytes),
+            "message": "Photos received and being sent",
         })
-    
-    except Exception as e:
-        print(f"Upload error: {e}")
+
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Upload error")
         return jsonify({"error": str(e)}), 500
+
 
 @app.route("/status/<unique_id>")
 def check_status(unique_id):
     """Link status check karta hai"""
-    cleanup_expired_links()
-    
-    if unique_id not in DATABASE:
+    link = config.get_link(unique_id)
+    if link is None:
         return jsonify({"status": "expired"}), 404
-    
-    data = DATABASE[unique_id]
+
     return jsonify({
-        "status": data["status"],
-        "photos_count": len(data.get("photos", [])),
-        "created_at": data["created_at"]
+        "status": link["status"],
+        "photos_count": len(link.get("photos", [])),
+        "sent_count": link.get("sent_count", 0),
+        "created_at": link["created_at"],
     })
 
-# ============ TELEGRAM INTEGRATION ============
 
-def send_photos_sync(unique_id):
-    """Photos ko original user ko Telegram pe bhejta hai (synchronous)"""
-    try:
-        data = DATABASE.get(unique_id)
-        if not data:
-            print(f"No data found for {unique_id}")
-            return
-        
-        user_id = data["user_id"]
-        photos = data.get("photos", [])
-        
-        if not photos:
-            print(f"No photos found for {unique_id}")
-            return
-        
-        # Create bot instance
-        bot = Bot(token=BOT_TOKEN)
-        
-        # Send message
-        bot.send_message(
-            chat_id=user_id,
-            text=f"📸 *{len(photos)} photos captured!*\n\n"
-                 f"👤 User: {data.get('user_name', 'Unknown')}\n"
-                 f"⏰ Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                 f"Captured photos:",
-            parse_mode="Markdown"
-        )
-        
-        # Send photos as media group (max 10 per group)
-        media_group = []
-        for i, photo in enumerate(photos):
-            media_group.append({
-                "type": "photo",
-                "media": photo,
-                "caption": f"Photo {i+1}/{len(photos)}" if i == 0 else None
-            })
-            
-            # Send in batches of 10
-            if len(media_group) == 10 or i == len(photos) - 1:
-                try:
-                    bot.send_media_group(
-                        chat_id=user_id,
-                        media=media_group
-                    )
-                    print(f"✅ Sent batch of {len(media_group)} photos")
-                except TelegramError as e:
-                    print(f"❌ Telegram error: {e}")
-                except Exception as e:
-                    print(f"❌ Error sending media group: {e}")
-                media_group = []
-        
-        # Update status
-        DATABASE[unique_id]["status"] = "completed"
-        print(f"✅ All photos sent for {unique_id}")
-        
-    except Exception as e:
-        print(f"❌ Error in send_photos_sync: {e}")
-
-# ============ BOT INTEGRATION ============
-
-def create_bot_link(user_id, user_name, photo_path):
-    """Bot ke through unique link create karta hai"""
-    unique_id = generate_unique_id()
-    
-    DATABASE[unique_id] = {
-        "user_id": user_id,
-        "user_name": user_name,
-        "created_at": datetime.now().isoformat(),
-        "status": "link_generated",
-        "photos": [],
-        "photo": photo_path
-    }
-    
-    link = f"{WEBHOOK_URL}/cam/{unique_id}"
-    return link, unique_id
-
-# ============ API ENDPOINTS (for bot integration) ============
+# ============ API ENDPOINTS ============
 
 @app.route("/api/create-link", methods=["POST"])
 def api_create_link():
-    """API endpoint for bot to create links"""
+    """API endpoint for creating links programmatically"""
     try:
-        data = request.json
+        data = request.get_json(silent=True) or {}
         user_id = data.get("user_id")
         user_name = data.get("user_name", "Unknown")
         photo_path = data.get("photo_path")
-        
+
         if not user_id:
             return jsonify({"error": "Missing user_id"}), 400
-        
-        link, unique_id = create_bot_link(user_id, user_name, photo_path)
-        
+
+        link, unique_id = create_link_record(user_id, user_name, photo_path)
+
         return jsonify({
             "success": True,
             "link": link,
             "unique_id": unique_id,
-            "expires_in": f"{LINK_EXPIRY_MINUTES} minutes"
+            "expires_in": f"{config.LINK_EXPIRY_MINUTES} minutes",
         })
-    
-    except Exception as e:
+
+    except Exception as e:  # noqa: BLE001
+        logger.exception("create-link error")
         return jsonify({"error": str(e)}), 500
+
 
 @app.route("/api/stats")
 def api_stats():
     """Bot statistics"""
-    cleanup_expired_links()
-    
+    config.cleanup_expired_links()
+    with config.LINKS_LOCK:
+        links = list(config.LINKS.values())
     return jsonify({
-        "active_links": len(DATABASE),
-        "total_photos": sum(len(d.get("photos", [])) for d in DATABASE.values()),
-        "server_time": datetime.now().isoformat()
+        "active_links": len(links),
+        "total_photos": sum(len(d.get("photos", [])) for d in links),
+        "bot": get_bot_status(),
+        "server_time": datetime.now().isoformat(),
     })
 
-# ============ BOT RUNNER (for web service) ============
 
-def run_bot_in_thread():
-    """Bot ko thread mein run karta hai"""
-    from bot import run_bot
-    thread = threading.Thread(target=run_bot, daemon=True)
-    thread.start()
-    print("🤖 Bot started in background thread")
+# ============ WSGI / GUNICORN ============
+# Note: yahan import-time par bot start hota hai taaki `gunicorn web_app:app`
+# chalte hi /start ka reply aane lage. Isliye gunicorn --workers 1 hona chahiye
+# (zyada workers = zyada polling = Telegram Conflict).
 
-# Bot ko immediately start karo (gunicorn ke liye)
-run_bot_in_thread()
+ensure_bot_started()
 
-# ============ MAIN ============
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    print(f"🌐 Starting web server on port {port}...")
-    print(f"🔗 Webhook URL: {WEBHOOK_URL}")
-    app.run(host="0.0.0.0", port=port, debug=False)
+    port = config.PORT
+    logger.info("🌐 Starting web server on port %s...", port)
+    start_bot()
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
