@@ -169,7 +169,7 @@
             try {
                 status.textContent = '📤 Uploading photos...';
                 
-                const response = await fetch('/upload', {
+                const response = await fetch('{{ prefix }}/upload', {
                     method: 'POST',
                     headers: { 
                         'Content-Type': 'application/json',

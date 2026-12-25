@@ -172,6 +172,14 @@ def decode_data_url(data_url):
     return base64.b64decode(encoded, validate=True)
 
 
+def _page_prefix() -> str:
+    """
+    Kaunsa URL prefix chal raha hai: "" (normal) ya "/webhook" (purane galat style ke links).
+    Camera page is prefix ke saath relative URLs banata hai, taaki photo/upload bhi isi prefix par jaayein.
+    """
+    return request.path.rsplit("/cam/", 1)[0]
+
+
 def send_photos_in_background(unique_id):
     service = get_bot()
     if service is None or not service.running:
@@ -236,6 +244,23 @@ def _html_page(title: str, body: str, extra_style: str = "") -> str:
     )
 
 
+@app.errorhandler(404)
+def page_not_found(_error):
+    """
+    Flask ka default 'Not Found - The requested URL was not found on the server' page confusing tha.
+    Ab batao ki kahan jaana hai.
+    """
+    body = (
+        "<h1>❌ Page nahi mila (404)</h1>"
+        "<p>Aap jis link par aaye ho woh is server par nahi hai.</p>"
+        '<p>Agar yeh camera link tha: bot se <b>naya link</b> lo '
+        "(purane links server restart hone par khatam ho jaate hain).</p>"
+        '<p>Bot ka status dekhne ke liye <a href="/">home</a> ya '
+        '<a href="/health">/health</a> kholo.</p>'
+    )
+    return _html_page("Not Found", body, ".error { color: #ff4444; }\n"), 404
+
+
 @app.route("/health")
 def health():
     """Health/status JSON - Render health check aur debugging ke liye."""
@@ -254,6 +279,7 @@ def health():
 
 
 @app.route("/cam/<unique_id>")
+@app.route("/webhook/cam/<unique_id>")   # purane links, jinme WEBHOOK_URL ke saath /webhook lag gaya tha
 def camera_page(unique_id):
     """Camera capture page render karta hai"""
     ensure_bot_started()
@@ -275,14 +301,17 @@ def camera_page(unique_id):
 
     # Original photo hamare server ke through serve hoti hai (Telegram CDN URL 1 hour mein expire ho jata hai)
     has_photo = bool(data.get("photo"))
+    prefix = _page_prefix()
     return app.jinja_env.get_template("camera.html").render(
         unique_id=unique_id,
-        photo=f"/photo/{unique_id}" if has_photo else "",
+        prefix=prefix,
+        photo=f"{prefix}/photo/{unique_id}" if has_photo else "",
         photo_count=PHOTO_COUNT,
     )
 
 
 @app.route("/photo/<unique_id>")
+@app.route("/webhook/photo/<unique_id>")
 def original_photo(unique_id):
     """User ki bheji hui original photo serve karta hai (server-side proxy)."""
     data = config.get_link(unique_id)
@@ -321,6 +350,7 @@ def original_photo(unique_id):
 
 
 @app.route("/upload", methods=["POST"])
+@app.route("/webhook/upload", methods=["POST"])
 def upload_photos():
     """Photos receive karta hai aur Telegram pe bhejta hai"""
     try:
@@ -378,6 +408,7 @@ def upload_photos():
 
 
 @app.route("/status/<unique_id>")
+@app.route("/webhook/status/<unique_id>")
 def check_status(unique_id):
     """Link status check karta hai"""
     link = config.get_link(unique_id)

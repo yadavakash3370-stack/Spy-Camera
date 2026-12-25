@@ -46,6 +46,8 @@ Check karne ke liye: `https://your-app.onrender.com/health`
 | error mein `Invalid token` / `BOT_TOKEN galat` | Token galat hai | BotFather se token dobara copy karo (spaces bhi mat rehne do). |
 | error mein `Conflict 409` | Bot 2 jagah chal raha hai | Doosra Render service / local `python bot.py` band karo. Bot khud 1 minute ke andar wapas aa jayega, ya service Restart karo. |
 | `"state": "disabled"` | `DISABLE_BOT=1` set hai | Env var hatao. |
+| Link kholne par `Not Found - The requested URL was not found on the server` | URL mein extra hissa hai, jaise `.../webhook/cam/<id>` | Render → Environment → `WEBHOOK_URL` sirf `https://your-app.onrender.com` rakho (aakhir mein `/webhook` kuch mat lagao) ya delete karo. App ab `/webhook` khud hata deta hai aur `/webhook/cam/...` purane links bhi chalata hai. |
+| Link kholne par `❌ Link Expired or Invalid` | Link expire ho gaya ya server restart hua | Bot ko nayi photo bhejo, naya link lo. |
 | Render logs mein `There is no current event loop in thread` | Purana code deploy hai | Latest `main` deploy karo aur manual Deploy → Clear build cache & deploy. |
 
 Render logs mein yeh lines aani chahiye:

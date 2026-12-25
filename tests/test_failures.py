@@ -185,6 +185,89 @@ def test_expiry_and_limits():
     assert "EXPIRED_HTML 404 True" in r.stdout, r.stdout
 
 
+def test_webhook_url_with_webhook_path_is_cleaned():
+    """Galti se WEBHOOK_URL=https://app.onrender.com/webhook (ya poora camera link) diya ho to bhi link sahi bane."""
+    r = run_py("""
+        import os, importlib, config
+        cases = [
+            'https://spy-camera-ckfb.onrender.com/webhook',
+            'https://spy-camera-ckfb.onrender.com/webhook/',
+            'https://spy-camera-ckfb.onrender.com/webhook/cam/0fa53855',
+            'https://spy-camera-ckfb.onrender.com/cam/0fa53855',
+            'https://spy-camera-ckfb.onrender.com/cam',
+            '  https://spy-camera-ckfb.onrender.com/webhook//  ',
+            'spy-camera-ckfb.onrender.com/webhook',
+            'https://my-own-domain.com/app',      # asli path jo humara nahi hai: chhedna nahi chahiye
+            'https://my-own-domain.com/app/0fa53855',
+        ]
+        for c in cases:
+            os.environ['WEBHOOK_URL'] = c
+            importlib.reload(config)
+            print('BASE', repr(c), '->', config.web_base_url())
+        os.environ['WEBHOOK_URL'] = 'https://spy-camera-ckfb.onrender.com/webhook'
+        importlib.reload(config)
+        import bot
+        link, uid = bot.create_link_record(1, 'x', None)
+        print('LINK', link)
+    """)
+    out = r.stdout + r.stderr
+    assert "BASE 'https://spy-camera-ckfb.onrender.com/webhook' -> https://spy-camera-ckfb.onrender.com" in out, out
+    assert "BASE 'https://spy-camera-ckfb.onrender.com/webhook/' -> https://spy-camera-ckfb.onrender.com" in out, out
+    assert "BASE 'https://spy-camera-ckfb.onrender.com/webhook/cam/0fa53855' -> https://spy-camera-ckfb.onrender.com" in out, out
+    assert "BASE 'https://spy-camera-ckfb.onrender.com/cam/0fa53855' -> https://spy-camera-ckfb.onrender.com" in out, out
+    assert "BASE 'https://spy-camera-ckfb.onrender.com/cam' -> https://spy-camera-ckfb.onrender.com" in out, out
+    assert "BASE '  https://spy-camera-ckfb.onrender.com/webhook//  ' -> https://spy-camera-ckfb.onrender.com" in out, out
+    assert "BASE 'spy-camera-ckfb.onrender.com/webhook' -> https://spy-camera-ckfb.onrender.com" in out, out
+    assert "BASE 'https://my-own-domain.com/app' -> https://my-own-domain.com/app" in out, out
+    assert "app/0fa53855' -> https://my-own-domain.com/app\n" not in out, out   # asli path kata nahi
+    assert "LINK https://spy-camera-ckfb.onrender.com/cam/" in out, out
+    assert "extra path" in out, out   # warning log mein
+
+
+def test_old_webhook_prefixed_links_work_and_404_page_is_helpful():
+    r = run_py("""
+        import base64
+        import os
+        os.environ['DISABLE_BOT'] = '1'
+        import config, bot, web_app
+        link, uid = bot.create_link_record(1, 'x', None)
+        with config.LINKS_LOCK:
+            config.LINKS[uid]['photo'] = 'https://api.telegram.org/file/bot123/photos/x.jpg'
+            config.LINKS[uid]['photo_bytes'] = b'cached-jpeg'   # download na karna pade
+        svc = bot.BotService('x')                                # bot "chal raha hai" (fake) - upload accept ho
+        svc.state = 'running'
+        svc.running = True
+        web_app._bot_service = svc
+        c = web_app.app.test_client()
+        old = c.get('/webhook/cam/' + uid)
+        body = old.get_data(as_text=True)
+        print('OLD_CAM', old.status_code, "fetch('/webhook/upload'" in body, ('/webhook/photo/' + uid) in body)
+        new = c.get('/cam/' + uid).get_data(as_text=True)
+        print('NEW_CAM', "fetch('/upload'" in new, ('/photo/' + uid) in new)
+        r_photo = c.get('/webhook/photo/' + uid)
+        print('OLD_PHOTO_ROUTE', r_photo.status_code, r_photo.data)
+        d = 'data:image/jpeg;base64,' + base64.b64encode(b'jpeg').decode()
+        print('OLD_UPLOAD', c.post('/webhook/upload', json={'unique_id': uid, 'photos': [d]}).status_code)
+        print('OLD_STATUS', c.get('/webhook/status/' + uid).status_code)
+        missing = c.get('/webhook/cam/0fa53855')     # galat prefix wala purana link, id maujood nahi
+        html = missing.get_data(as_text=True)
+        print('MISSING', missing.status_code, 'Link Expired or Invalid' in html and 'The requested URL was not found' not in html)
+        unknown = c.get('/koi-aur-page')            # sach mein maujood nahi -> hamara 404 help page
+        uhtml = unknown.get_data(as_text=True)
+        print('UNKNOWN', unknown.status_code, 'Page nahi mila' in uhtml and 'The requested URL was not found' not in uhtml)
+        print('HOME_OK', c.get('/').status_code, c.get('/health').status_code)
+    """)
+    out = r.stdout + r.stderr
+    assert "OLD_CAM 200 True True" in out, out
+    assert "NEW_CAM True True" in out, out
+    assert "OLD_PHOTO_ROUTE 200 b'cached-jpeg'" in out, out
+    assert "OLD_UPLOAD 200" in out, out
+    assert "OLD_STATUS 200" in out, out
+    assert "MISSING 404 True" in out, out
+    assert "UNKNOWN 404 True" in out, out
+    assert "HOME_OK 200 200" in out, out
+
+
 def test_bot_py_standalone_needs_token():
     r = run_py("import runpy; runpy.run_path('bot.py', run_name='__main__')")
     assert r.returncode != 0 and "Missing environment variable(s): BOT_TOKEN" in (r.stderr + r.stdout), r.stdout + r.stderr
