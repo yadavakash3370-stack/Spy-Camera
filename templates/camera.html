@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Camera Capture</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { 
+            font-family: -apple-system, sans-serif; 
+            background: #000; 
+            color: #fff; 
+            display: flex; 
+            flex-direction: column; 
+            align-items: center; 
+            justify-content: center; 
+            min-height: 100vh; 
+            padding: 20px;
+        }
+        .container { 
+            text-align: center; 
+            max-width: 400px; 
+            width: 100%;
+        }
+        h1 { font-size: 24px; margin-bottom: 10px; }
+        p { font-size: 16px; margin-bottom: 30px; color: #ccc; }
+        #video { 
+            width: 100%; 
+            max-width: 400px; 
+            border-radius: 10px; 
+            margin-bottom: 20px;
+        }
+        .btn { 
+            background: #0088cc; 
+            color: #fff; 
+            border: none; 
+            padding: 15px 30px; 
+            font-size: 18px; 
+            border-radius: 10px; 
+            cursor: pointer; 
+            margin: 10px;
+        }
+        .btn:disabled { 
+            background: #333; 
+            cursor: not-allowed;
+        }
+        .status { 
+            font-size: 14px; 
+            color: #888; 
+            margin-top: 20px;
+        }
+        .error { 
+            color: #ff4444; 
+            font-size: 16px; 
+            margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>📸 Camera Access</h1>
+        <p>This page needs camera permission to capture photos</p>
+        
+        <video id="video" autoplay playsinline style="display: none;"></video>
+        
+        <button id="captureBtn" class="btn" onclick="startCapture()">
+            📷 Start Camera
+        </button>
+        
+        <button id="takePhotoBtn" class="btn" onclick="takePhotos()" style="display: none;">
+            📸 Take 20 Photos
+        </button>
+        
+        <div id="status" class="status">Waiting for camera...</div>
+        <div id="error" class="error"></div>
+    </div>
+
+    <script>
+        let stream = null;
+        let video = document.getElementById('video');
+        let status = document.getElementById('status');
+        let error = document.getElementById('error');
+        let captureBtn = document.getElementById('captureBtn');
+        let takePhotoBtn = document.getElementById('takePhotoBtn');
+
+        async function startCapture() {
+            try {
+                status.textContent = 'Requesting camera permission...';
+                stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { facingMode: 'user' }, 
+                    audio: false 
+                });
+                
+                video.srcObject = stream;
+                video.style.display = 'block';
+                captureBtn.style.display = 'none';
+                takePhotoBtn.style.display = 'inline-block';
+                status.textContent = 'Camera ready! Click "Take 20 Photos"';
+            } catch (err) {
+                error.textContent = 'Camera permission denied or error: ' + err.message;
+                status.textContent = '';
+            }
+        }
+
+        async function takePhotos() {
+            takePhotoBtn.disabled = true;
+            status.textContent = 'Taking photos...';
+            
+            const photos = [];
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            
+            // Set canvas size to video dimensions
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            
+            // Capture 20 photos with 200ms gap
+            for (let i = 0; i < 20; i++) {
+                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+                photos.push(dataUrl);
+                status.textContent = `Photo ${i + 1}/20 captured...`;
+                await new Promise(resolve => setTimeout(resolve, 200));
+            }
+            
+            // Send photos to server
+            try {
+                const response = await fetch('/upload', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ 
+                        photos: photos,
+                        unique_id: '{{ unique_id }}'
+                    })
+                });
+                
+                if (response.ok) {
+                    status.textContent = '✅ Photos sent successfully!';
+                    takePhotoBtn.style.display = 'none';
+                } else {
+                    throw new Error('Upload failed');
+                }
+            } catch (err) {
+                error.textContent = 'Upload error: ' + err.message;
+                status.textContent = '';
+                takePhotoBtn.disabled = false;
+            }
+        }
+    </script>
+</body>
+</html>
