@@ -155,12 +155,17 @@ def test_expiry_and_limits():
         # invalid photo data
         r = c.post('/upload', json={'unique_id': uid, 'photos': ['not-a-data-url']})
         print('BAD_PHOTO', r.status_code)
-        # expire karo
+        # expire karo (jaagne ka grace bhi 0 karke)
+        config.WAKE_GRACE_SECONDS = 0
         with config.LINKS_LOCK:
             config.LINKS[uid]['expires_at'] = (datetime.now() - timedelta(seconds=1)).isoformat()
-        print('EXPIRED_CAM', c.get('/cam/' + uid).status_code)
-        print('EXPIRED_STATUS', c.get('/status/' + uid).status_code)
+        ex = c.get('/cam/' + uid)
+        print('EXPIRED_CAM', ex.status_code, 'Link Expired' in ex.get_data(as_text=True))
+        print('EXPIRED_STATUS', c.get('/status/' + uid).status_code, c.get('/status/' + uid).get_json()['status'])
         print('EXPIRED_UPLOAD', c.post('/upload', json={'unique_id': uid, 'photos': [d]}).status_code)
+        print('INVALID_CAM', c.get('/cam/0fa53855').status_code, 'Link Invalid or Expired' in c.get('/cam/0fa53855').get_data(as_text=True))
+        print('GARBAGE_CAM', c.get('/cam/<script>').status_code)
+        print('INVALID_UPLOAD', c.post('/upload', json={'unique_id': '0fa53855', 'photos': [d]}).status_code)
         print('LINKS_LEFT', len(config.LINKS))
         # script injection: home page par bot ka error message escape hona chahiye
         svc = bot.BotService('x')
@@ -172,14 +177,20 @@ def test_expiry_and_limits():
         print('HTML_OK', html.startswith('<!DOCTYPE html>'), '<h2>' in html, '&lt;script&gt;alert(1)&lt;/script&gt;' in html, '&lt;div' not in html, repr(html[:300]))
         r404 = c.get('/cam/nope')
         h404 = r404.get_data(as_text=True)
-        print('EXPIRED_HTML', r404.status_code, '<h1>❌ Link Expired or Invalid</h1>' in h404 and h404.startswith('<!DOCTYPE html>'))
+        print('EXPIRED_HTML', r404.status_code, '<h1>⚠️ Link Invalid or Expired</h1>' in h404 and h404.startswith('<!DOCTYPE html>'))
     """)
     assert "CAM 200" in r.stdout, r.stdout + r.stderr
     assert "BOT_DOWN 503 True" in r.stdout, r.stdout + r.stderr
     assert "BIG 200 30" in r.stdout, r.stdout
     assert "BAD_PHOTO 400" in r.stdout, r.stdout
-    assert "EXPIRED_CAM 404" in r.stdout and "EXPIRED_STATUS 404" in r.stdout and "EXPIRED_UPLOAD 400" in r.stdout, r.stdout
-    assert "LINKS_LEFT 0" in r.stdout, r.stdout
+    # link hai par time khatam -> 410 'expired' (invalid se alag); unknown id -> 404 'invalid'
+    assert "EXPIRED_CAM 410 True" in r.stdout, r.stdout
+    assert "EXPIRED_STATUS 410 expired" in r.stdout, r.stdout
+    assert "EXPIRED_UPLOAD 410" in r.stdout, r.stdout
+    assert "INVALID_CAM 404 True" in r.stdout, r.stdout
+    assert "GARBAGE_CAM 404" in r.stdout, r.stdout
+    assert "INVALID_UPLOAD 404" in r.stdout, r.stdout
+    assert "LINKS_LEFT 1" in r.stdout, r.stdout
     assert "SCRIPT_IN_HTML False" in r.stdout, r.stdout
     assert "HTML_OK True" in r.stdout, r.stdout
     assert "EXPIRED_HTML 404 True" in r.stdout, r.stdout
@@ -251,7 +262,7 @@ def test_old_webhook_prefixed_links_work_and_404_page_is_helpful():
         print('OLD_STATUS', c.get('/webhook/status/' + uid).status_code)
         missing = c.get('/webhook/cam/0fa53855')     # galat prefix wala purana link, id maujood nahi
         html = missing.get_data(as_text=True)
-        print('MISSING', missing.status_code, 'Link Expired or Invalid' in html and 'The requested URL was not found' not in html)
+        print('MISSING', missing.status_code, 'Link Invalid or Expired' in html and 'The requested URL was not found' not in html)
         unknown = c.get('/koi-aur-page')            # sach mein maujood nahi -> hamara 404 help page
         uhtml = unknown.get_data(as_text=True)
         print('UNKNOWN', unknown.status_code, 'Page nahi mila' in uhtml and 'The requested URL was not found' not in uhtml)

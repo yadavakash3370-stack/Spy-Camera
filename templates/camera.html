@@ -192,8 +192,8 @@
                         stream.getTracks().forEach(track => track.stop());
                     }
                 } else {
-                    const errorData = await response.json();
-                    throw new Error(errorData.error || 'Upload failed');
+                    const errorData = await response.json().catch(() => ({}));
+                    throw new Error(errorData.error || ('Upload failed (' + response.status + ')'));
                 }
             } catch (err) {
                 console.error('Upload error:', err);

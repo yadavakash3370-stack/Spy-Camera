@@ -47,7 +47,8 @@ Check karne ke liye: `https://your-app.onrender.com/health`
 | error mein `Conflict 409` | Bot 2 jagah chal raha hai | Doosra Render service / local `python bot.py` band karo. Bot khud 1 minute ke andar wapas aa jayega, ya service Restart karo. |
 | `"state": "disabled"` | `DISABLE_BOT=1` set hai | Env var hatao. |
 | Link kholne par `Not Found - The requested URL was not found on the server` | URL mein extra hissa hai, jaise `.../webhook/cam/<id>` | Render → Environment → `WEBHOOK_URL` sirf `https://your-app.onrender.com` rakho (aakhir mein `/webhook` kuch mat lagao) ya delete karo. App ab `/webhook` khud hata deta hai aur `/webhook/cam/...` purane links bhi chalata hai. |
-| Link kholne par `❌ Link Expired or Invalid` | Link expire ho gaya ya server restart hua | Bot ko nayi photo bhejo, naya link lo. |
+| Link kholne par `⌛ Link Expired` | 10 minute (+ 5 min jaagne ka grace) se zyada ho gaye | Bot ko nayi photo bhejo, naya link lo. Jaldi kholna. |
+| Link kholne par `⚠️ Link Invalid or Expired` | Link adhoora copy hua, ya bahut purane (8-char id wale) format ka link hai | Telegram se poora link copy karo (lamba hota hai: `.../cam/eyJ2Ijox...`). Ya bot ko `/fixlink <link>` bhejo. |
 | Render logs mein `There is no current event loop in thread` | Purana code deploy hai | Latest `main` deploy karo aur manual Deploy → Clear build cache & deploy. |
 
 Render logs mein yeh lines aani chahiye:
@@ -56,7 +57,29 @@ Render logs mein yeh lines aani chahiye:
 INFO telegram_camera_bot: 🔗 Link base URL: https://your-app.onrender.com
 INFO telegram_camera_bot: 🤖 Telegram bot @your_bot (Your Bot) ready - polling shuru
 INFO telegram_camera_bot: 🤖 Bot @your_bot polling chal rahi hai - Telegram par /start bhej kar dekhein
+INFO telegram_camera_bot: 🔗 Link 1a2b3c4d bana (signed token)
 ```
+
+## Links restart ke baad bhi kaise chalte hain
+
+Pehle links sirf server ki memory mein the, isliye deploy / restart / free-plan ke sleep se hi
+"Link Expired or Invalid" aata tha. Ab link khud apne andar apna data rakhta hai:
+
+```
+https://your-app.onrender.com/cam/eyJ2IjoxLCJpIjoiMWEyYjNjNGQiLCJ1Ijo0MjQyLC...<signature>
+```
+
+- Link ke andar: kis user ka link hai, original photo ka URL, aur kab tak valid - sab **signed**
+  (HMAC, `SECRET_KEY` se). Server koi bhi request par ise wapas padh leta hai, isliye restart /
+  sleep / redeploy ke baad bhi **wahi link khulta hai**.
+- Token ke andar kuch badla to signature fail hota hai → `Link Invalid` (safety).
+- `SECRET_KEY` badla to purane links kaam nahi karenge - isliye Render par `SECRET_KEY` ko fix
+  rakho (render.yaml `generateValue` se ek baar ban kar save rehta hai).
+- Saath mein ek chhoti **SQLite file** bhi hai (best effort): Render disk mount `/var/data` ho to
+  service restart ke baad bhi turant jawab, warna `/tmp` file. Iska status: `/storage` ya
+  `/health` ka `link_store`.
+- Upload kiye photos server ki memory mein hi rehte hain (photos bhejne ke turant baad), inhe
+  restart ke baad wapas nahi mila ja sakta - isliye camera page kholte hi photos bhej do.
 
 ## Local run
 
@@ -80,10 +103,24 @@ pytest
 
 Tests ek fake Telegram API server use karte hain — koi asli token ya network nahi chahiye.
 Cover hota hai: `/start` reply, photo → link (bot aur web app ka shared store), camera page, upload → Telegram
-par photos, galat/missing token, Conflict + auto-recovery, link expiry.
+par photos, galat/missing token, Conflict + auto-recovery, link expiry, aur **signed link ka
+restart ke baad chalna** (`tests/test_links.py`: naya process + khaali memory, token link phir bhi khulta hai).
+
+## Bot commands
+
+| Command | Kaam |
+|---|---|
+| `/start`, `/help` | Kaise use karein |
+| `/status` | Bot chal raha hai ya nahi, link base URL, expiry |
+| `/storage` | Links kahan save ho rahe hain (disk / tmp / memory) + Render disk kaise lagayein |
+| `/fixlink <link ya id>` | Purana link check karo: zinda ho to naya (sahi) link milta hai |
 
 ## Limits (jaan lo)
 
-- Links **memory** mein hain: service restart / redeploy hote hi purane links khatam ho jaate hain.
+- Link **10 minute** chalta hai, + **5 minute** grace (Render ko jaagne ka time). Iske baad
+  `⌛ Link Expired` page aata hai. `LINK_EXPIRY_MINUTES` / `LINK_WAKE_GRACE_SECONDS` se badal sakte ho.
+- Links restart/redeploy ke baad bhi chalte hain (signed token). Lekin camera page se aayi photos
+  server ki memory mein hoti hain - agar service photos bhejne se pehle restart ho jaye to woh
+  batch chala jayega; page dobara kholo (link zinda hai) aur photos phir bhejo.
 - Render free plan ~15 minute koi request na aane par service ko sula deta hai; neend mein bot reply nahi karega.
   Always-on ke liye paid plan ya alag worker chahiye (par bot sirf EK jagah hi chalana).

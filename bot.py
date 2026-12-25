@@ -25,12 +25,19 @@ import asyncio
 import io
 import logging
 import os
+import re
 import threading
 import uuid
 from datetime import datetime, timedelta
 
 import httpx
-from telegram import InputFile, InputMediaPhoto, Update
+from telegram import (
+    BotCommand,
+    InputFile,
+    InputMediaPhoto,
+    LinkPreviewOptions,
+    Update,
+)
 from telegram.error import Conflict, InvalidToken, TelegramError
 from telegram.ext import (
     Application,
@@ -45,6 +52,13 @@ import config
 logger = logging.getLogger("telegram_camera_bot")
 
 PHOTO_COUNT = 20  # camera page jitni photos capture karta hai
+TELEGRAM_COMMANDS = [
+    BotCommand("start", "Bot shuru karein"),
+    BotCommand("help", "Kaise use karein"),
+    BotCommand("status", "Bot aur links ka status"),
+    BotCommand("storage", "Links kahan save ho rahe hain"),
+    BotCommand("fixlink", "Purane URL wala link sahi karein: /fixlink <link ya id>"),
+]
 
 CONFLICT_MESSAGE = (
     "Telegram ne 'Conflict 409: terminated by other getUpdates request' diya - "
@@ -71,9 +85,11 @@ HELP_TEXT = (
     "4️⃣ They open it → allow camera → {count} photos captured\n"
     "5️⃣ Photos automatically come back to you!\n\n"
     "⚠️ *Important:*\n"
-    "• Link expires in {expiry} minutes\n"
+    "• Link {expiry} minutes mein expire hota hai - jaldi kholna\n"
+    "• Render free plan par link kholne mein pehli baar 30-60s lag sakte hain (service jaagti hai) - page khul jaane do\n"
     "• Camera permission is required\n"
-    "• Photos are sent directly via Telegram\n\n"
+    "• Photos are sent directly via Telegram\n"
+    "• Koi purana link galat URL deta hai to: /fixlink <link>\n\n"
     "Type /start to begin!"
 )
 
@@ -85,17 +101,20 @@ def generate_unique_id() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def create_link_record(user_id, user_name, photo_url=None):
+def create_link_record(user_id, user_name, photo_url=None, photo_bytes=None):
     """
-    Naya unique link record banata hai aur SHARED store (config.LINKS) mein daalta hai.
+    Naya unique link record banata hai aur SHARED store (config.LINKS) mein daalta hai
+    (aur turant file mein save karta hai, taaki service restart par link zinda rahe).
     Returns: (link, unique_id)
     """
+    config.init_store()
     unique_id = generate_unique_id()
     now = datetime.now()
 
     with config.LINKS_LOCK:
         config.cleanup_expired_links()
         config.LINKS[unique_id] = {
+            "unique_id": unique_id,
             "user_id": user_id,
             "user_name": user_name,
             "created_at": now.isoformat(),
@@ -103,9 +122,17 @@ def create_link_record(user_id, user_name, photo_url=None):
             "status": "link_generated",
             "photos": [],
             "photo": photo_url,
+            "photo_bytes": photo_bytes,
+            "photo_mime": "image/jpeg" if photo_bytes else None,
         }
+        config.save_link(unique_id)
 
-    link = f"{config.web_base_url()}/cam/{unique_id}"
+    # Link ke andar hi data + signature hota hai (signed token), isliye restart/redeploy ke baad
+    # bhi yeh link "Invalid" nahi hota. Purane /cam/<8-char id> links bhi support hain.
+    with config.LINKS_LOCK:
+        token = config.make_link_token(config.LINKS[unique_id])
+    link = f"{config.web_base_url()}/cam/{token}"
+    logger.info("🔗 Link %s bana (signed token)", unique_id)
     return link, unique_id
 
 
@@ -130,6 +157,18 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown",
     )
 
+def _store_summary() -> str:
+    st = config.storage_status()
+    kind = st["kind"]
+    if kind == "disk":
+        return "✅ Render disk (service restart/redeploy ke baad bhi links zinda rehte hain)"
+    if kind == "temp":
+        return "✅ /tmp file + signed links (restart/sleep ke baad bhi links zinda; Render disk se aur bhi pakka)"
+    if kind == "file":
+        return "✅ SQLite file (LINK_DB_PATH) + signed links"
+    return "✅ signed links (restart ke baad bhi chalte hain; disk ho to jawab turant milta hai)"
+
+
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """/status - bot zinda hai ya nahi, user ko batao"""
     if not update.message:
@@ -142,7 +181,34 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "✅ Bot chal raha hai!\n"
         f"🔗 Link base: {base} ({where})\n"
-        f"⏰ Link expiry: {config.LINK_EXPIRY_MINUTES} minutes",
+        f"⏰ Link expiry: {config.LINK_EXPIRY_MINUTES} minutes\n"
+        f"🗄️ Links store: {_store_summary()}",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
+async def storage_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/storage - links kahan save ho rahe hain aur kaise behtar karein"""
+    if not update.message:
+        return
+    st = config.storage_status()
+    lines = [
+        "🗄️ *Links kahan save ho rahe hain*",
+        f"Abhi: {_store_summary()}",
+        f"Abhi memory mein links: {st['links_in_memory']}",
+        f"Link expiry: {config.LINK_EXPIRY_MINUTES} min (+ {config.wake_grace_seconds() // 60} min jaagne ka grace)",
+        "",
+        "*Link kyun zinda rehta hai:*",
+        "Link ke andar hi uska data + signature hota hai, isliye service restart / sleep / redeploy",
+        "ke baad bhi wahi link khulta hai. Disk ki zarurat nahi.",
+        "",
+        "*Option - Render disk (optional, jawab turant):*",
+        "Render → service → Disks → Add Disk → Mount path `/var/data`.",
+        "Code khud pehchan leta hai (`LINK_STORE=auto`).",
+    ]
+    await update.message.reply_text(
+        "\n".join(lines), parse_mode="Markdown",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
 
 
@@ -156,6 +222,98 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+_LINK_IN_TEXT = re.compile(r"/(?:webhook/)?cam/([A-Za-z0-9._\-]+)")
+_PLAIN_LINK_PART = re.compile(r"^[A-Za-z0-9._\-]{4,600}$")
+
+
+def _link_part_from_text(text: str):
+    """Text (ya poora URL) se /cam/ ke baad wala hissa nikalo - token ya purana 8-char id."""
+    match = _LINK_IN_TEXT.search(text or "")
+    if match:
+        return match.group(1)
+    stripped = (text or "").strip()
+    if _PLAIN_LINK_PART.match(stripped):
+        return stripped
+    return None
+
+
+def _uid_from_link_part(part: str):
+    """Link ka hissa (token ya id) -> unique id. Token ka signature bhi check hota hai."""
+    if not part:
+        return None
+    if re.fullmatch(r"[0-9A-Fa-f]{4,32}", part):
+        return part.lower()
+    payload = config.read_link_token(part)
+    return payload["i"] if payload else None
+
+
+async def fixlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /fixlink <purana link ya id> - purane (galat URL / expire / server restart) link ko
+    check karta hai, zinda ho to sahi URL deta hai.
+    """
+    if not update.message or not update.effective_user:
+        return
+    text = (update.message.text or "").strip()
+    arg = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+    if not arg:
+        await update.message.reply_text(
+            "Use: /fixlink <poora link>\n"
+            "Example: /fixlink https://app.onrender.com/cam/eyJ2IjoxLCJpIjoi...",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        return
+    part = _link_part_from_text(arg)
+    uid = _uid_from_link_part(part)
+    if not uid:
+        await update.message.reply_text(
+            "Isme link nahi mila (ya link ka signature galat hai).\n"
+            "Poora link copy karke bhejo: https://app.onrender.com/cam/...",
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        return
+    config.refresh_links()
+    data = config.get_link(uid)
+    if data is None and part:
+        payload = config.read_link_token(part)
+        if payload is not None:
+            candidate = config.materialize_link(payload)
+            if not config.is_expired(candidate):
+                data = candidate
+    if data is None:
+        info = config.expired_info(uid)
+        if info is not None:
+            await update.message.reply_text(
+                f"⌛ Link `{uid}` ka time khatam ho gaya tha. Naya lene ke liye mujhe ek nayi photo bhejo.",
+                parse_mode="Markdown",
+            )
+            return
+        await update.message.reply_text(
+            f"❌ Link `{uid}` ab is server par maujood nahi hai.\n"
+            "Naya lene ke liye mujhe ek nayi photo bhejo.",
+            parse_mode="Markdown",
+        )
+        return
+    if data.get("user_id") != update.effective_user.id:
+        await update.message.reply_text("❌ Yeh link aapka nahi hai.")
+        return
+    expires = config.hard_expiry(data)
+    left = expires - datetime.now()
+    mins = max(0, int(left.total_seconds() // 60))
+    secs = max(0, int(left.total_seconds() % 60))
+    data.setdefault("unique_id", uid)
+    with config.LINKS_LOCK:
+        new_link = f"{config.web_base_url()}/cam/{config.make_link_token(data)}"
+    await update.message.reply_text(
+        "✅ Yeh link abhi zinda hai!\n\n"
+        f"🔗 Sahi link: `{new_link}`\n"
+        f"⏰ Baaki time: {mins} min {secs} sec\n\n"
+        "(Purane /webhook wale link bhi chalenge.)",
+        parse_mode="Markdown",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
+
+
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Photo receive handler"""
     if not update.message or not update.effective_user or not update.message.photo:
@@ -164,23 +322,34 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     photo = update.message.photo[-1]
 
+    # Original photo: bytes pehle rakh lete hain (Telegram CDN URL sirf ~1 ghanta chalta hai)
+    photo_url = None
+    photo_bytes = None
     try:
-        file = await context.bot.get_file(photo.file_id)
-        photo_url = file.file_path  # Telegram CDN URL (1 hour valid)
-    except TelegramError:
+        tg_file = await context.bot.get_file(photo.file_id)
+        photo_url = tg_file.file_path
+        if photo.file_size is None or photo.file_size <= 9 * 1024 * 1024:
+            photo_bytes = bytes(await tg_file.download_as_bytearray())
+    except (TelegramError, OSError):
         logger.exception("get_file failed")
-        photo_url = None
 
-    link, unique_id = create_link_record(user.id, user.full_name, photo_url)
+    link, unique_id = create_link_record(user.id, user.full_name, photo_url, photo_bytes)
+    store_note = (
+        "🛡️ Yeh link signed hai - server restart / sleep / redeploy ke baad bhi chalega "
+        f"(sirf {config.LINK_EXPIRY_MINUTES} min tak)."
+    )
 
+    # Link ko backtick code mein rakhte hain taaki Telegram /webhook ko apne aap link na banaye
     await update.message.reply_text(
         "✅ *Photo received!*\n\n"
         f"🔗 *Your unique link:*\n`{link}`\n\n"
-        f"⏰ *Expires in:* {config.LINK_EXPIRY_MINUTES} minutes\n"
+        f"⏰ *Expires in:* {config.LINK_EXPIRY_MINUTES} minutes (server ke jaagne ka extra {config.wake_grace_seconds() // 60} minute bhi milta hai)\n"
+        f"{store_note}\n"
         f"📸 *Flow:* Link kholega → Camera permission → {PHOTO_COUNT} photos → Aapko mil jaayengi\n\n"
         "*Share this link with anyone:*\n"
-        "_(Copy button link ko copy karta hai, tap karne se link khul jaayega - isliye link khud mat kholna.)_",
+        "_(Link ko tap karne se yahin khul jaayega; share karne ke liye tap karke 'Copy Link' karo.)_",
         parse_mode="Markdown",
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
     logger.info("Link %s created for user %s", unique_id, user.id)
 
@@ -211,6 +380,8 @@ def build_application():
     application.add_handler(CommandHandler("start", start_command, filters=filters.ALL))
     application.add_handler(CommandHandler("help", help_command, filters=filters.ALL))
     application.add_handler(CommandHandler("status", status_command, filters=filters.ALL))
+    application.add_handler(CommandHandler("storage", storage_command, filters=filters.ALL))
+    application.add_handler(CommandHandler("fixlink", fixlink_command, filters=filters.ALL))
     application.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     application.add_error_handler(error_handler)
@@ -226,6 +397,10 @@ async def prepare_polling(application):
     """
     await application.initialize()  # Bot aur Updater dono initialize hote hain
     await application.bot.delete_webhook(drop_pending_updates=False)
+    try:  # Telegram ke command menu mein /start, /help ... dikhne ke liye (optional)
+        await application.bot.set_my_commands(TELEGRAM_COMMANDS)
+    except TelegramError:
+        logger.warning("Bot commands set nahi ho paaye", exc_info=True)
     me = await application.bot.get_me()
     logger.info("🤖 Telegram bot @%s (%s) ready - polling shuru", me.username, me.first_name)
     return me
@@ -303,6 +478,7 @@ async def send_photos_to_user(unique_id):
         if unique_id in config.LINKS:
             config.LINKS[unique_id]["status"] = "completed"
             config.LINKS[unique_id]["sent_count"] = sent
+            config.mark_dirty(unique_id)
 
     logger.info("✅ %d/%d photos sent for link %s", sent, len(photos), unique_id)
     return sent
@@ -379,6 +555,7 @@ class BotService:
         self._stop_event = asyncio.Event()
         try:
             application = build_application()
+            application._bot_service = self       # commands ko service chahiye (jaise /status)
             self.application = application
             me = await prepare_polling(application)
         except InvalidToken:
@@ -543,6 +720,7 @@ class BotService:
             "username": self.bot_username,
             "error": self.last_error,
             "last_polling_error": self._last_polling_error,
+            "telegram_api_base_url": self.application.bot.base_url if self.application else None,
         }
 
 

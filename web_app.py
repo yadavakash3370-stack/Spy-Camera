@@ -21,9 +21,10 @@ import base64
 import binascii
 import logging
 import os
+import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from flask import Flask, Response, jsonify, request
 from markupsafe import escape
@@ -40,6 +41,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("telegram_camera_bot")
 
 MAX_PHOTOS_PER_UPLOAD = 30
+_LINK_ID_RE = re.compile(r"^[0-9A-Fa-f]{4,32}$")   # link id sirf hex characters ka hota hai
+
+config.init_store()   # import hote hi link file kholo (gunicorn ke har worker mein)
 
 # ============ FLASK APP ============
 app = Flask(__name__)
@@ -85,6 +89,9 @@ def start_bot():
             return _bot_service
 
         logger.info("🔗 Link base URL: %s", config.web_base_url())
+        warning = config.link_secret_warning()
+        if warning:
+            logger.warning("⚠️ %s", warning)
         _bot_service = BotService(config.BOT_TOKEN)
         _bot_service.start()
         return _bot_service
@@ -159,6 +166,19 @@ def ensure_bot_started():
 
 # ============ HELPERS ============
 
+@app.before_request
+def _before_request():
+    """
+    Har request par: link store kholo aur baaki processes / Telegram storage se naye links lao.
+    Pehli request (Render service ke jaagne ke baad) par bhi yahi hota hai.
+    """
+    try:
+        config.init_store()
+        config.refresh_links()
+    except Exception:  # noqa: BLE001
+        logger.exception("Link store refresh nahi ho paaya")
+
+
 def _active_links_count() -> int:
     with config.LINKS_LOCK:
         return len(config.LINKS)
@@ -221,11 +241,25 @@ def home():
         "<h1>🤖 Telegram Camera Bot</h1>"
         f'<div class="status"><h2>{bot_line}</h2>{error_html}{warning_html}'
         f"<p>Active links: {_active_links_count()}</p>"
+        f"<p>Link store: {escape(_storage_line())}</p>"
+        f"<p>Link expiry: {config.LINK_EXPIRY_MINUTES} min (+ {config.wake_grace_seconds() // 60} min jaagne ka extra)</p>"
         f"<p>Link base URL: {escape(config.web_base_url())}</p>"
         f"<p>Server time: {server_time}</p>"
         '<p><a href="/health">/health</a></p></div>'
     )
     return _html_page("Telegram Camera Bot", body)
+
+
+def _storage_line() -> str:
+    st = config.storage_status()
+    kind = st["kind"]
+    if kind == "disk":
+        return "Render disk — service restart ke baad bhi links zinda"
+    if kind == "temp":
+        return f"/tmp file ({st['path']}) — sleep/restart tak zinda, redeploy par saaf"
+    if kind == "file":
+        return f"file {st['path']}"
+    return "⚠️ sirf memory — service restart par saare links khatam (/storage dekhein)"
 
 
 def _html_page(title: str, body: str, extra_style: str = "") -> str:
@@ -253,8 +287,7 @@ def page_not_found(_error):
     body = (
         "<h1>❌ Page nahi mila (404)</h1>"
         "<p>Aap jis link par aaye ho woh is server par nahi hai.</p>"
-        '<p>Agar yeh camera link tha: bot se <b>naya link</b> lo '
-        "(purane links server restart hone par khatam ho jaate hain).</p>"
+        "<p>Agar yeh camera link tha: Telegram mein bot ko nayi photo bhej kar <b>naya link</b> lo.</p>"
         '<p>Bot ka status dekhne ke liye <a href="/">home</a> ya '
         '<a href="/health">/health</a> kholo.</p>'
     )
@@ -273,50 +306,131 @@ def health():
         "token_configured": not config.missing_config(),
         "link_base_url": config.web_base_url(),
         "active_links": _active_links_count(),
+        "link_store": config.storage_status(),
+        "link_expiry_minutes": config.LINK_EXPIRY_MINUTES,
+        "runtime": config.render_runtime(),
         "server_time": datetime.now().isoformat(),
     }
     return jsonify(body), 200
 
 
-@app.route("/cam/<unique_id>")
-@app.route("/webhook/cam/<unique_id>")   # purane links, jinme WEBHOOK_URL ke saath /webhook lag gaya tha
-def camera_page(unique_id):
+def _invalid_link_page(unique_id):
+    """Link is server par hai hi nahi - wajah samjhao."""
+    runtime = config.render_runtime()
+    store = config.storage_status()
+    reasons = []
+    if runtime["is_render"] and runtime["just_woke_up"]:
+        reasons.append(
+            "<li><b>Server abhi jaaga hai</b> (Render free service so jaati hai). Link purana ho to is dauran saaf ho gaya "
+            "ho sakta hai.</li>"
+        )
+    if store["kind"] == "memory":
+        reasons.append(
+            "<li>Is server par <b>links sirf memory mein</b> rehte hain - har restart / naye deploy par purane links khatam ho jaate hain.</li>"
+        )
+    elif store["kind"] == "temp":
+        reasons.append("<li>Server <b>redeploy / restart</b> hua to /tmp bhi saaf ho jaata hai.</li>")
+    reasons.append("<li>Link <b>adhoora copy</b> hua ho - Telegram se poora link copy karo (woh lamba hota hai).</li>")
+    reasons.append("<li>Link <b>bohot purana</b> ho (expire ho chuka ho) - purane links par 'Expired' page aata hai.</li>")
+    body = (
+        "<h1>⚠️ Link Invalid or Expired</h1>"
+        f'<p>Link <code>{escape(unique_id)}</code> is server par maujood nahi hai.</p>'
+        "<p><b>Wajah ho sakti hai:</b></p><ul style='text-align:left;display:inline-block'>"
+        + "".join(reasons) +
+        "</ul>"
+        "<p><b>Kya karein:</b> Telegram mein bot ko ek <u>nayi photo</u> bhejo aur naya link turant kholo. "
+        "Naya link server restart hone par bhi chalta rahega.</p>"
+        "<p style='color:#666;font-size:14px'>Bot ko <code>/fixlink purana-link</code> bhi bhej sakte ho - "
+        "agar link abhi zinda hai to bot sahi URL dega.</p>"
+        f'<p style="color:#666;font-size:13px">Server abhi: {escape(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))} · '
+        f'uptime {runtime["uptime_seconds"]}s · link store: {escape(store["kind"])}</p>'
+    )
+    return _html_page("Link Expired", body, ".error { color: #ff4444; font-size: 24px; }\n"), 404
+
+
+def _expired_link_page(info):
+    mins = config.LINK_EXPIRY_MINUTES
+    valid_until = info.get("valid_until") or info.get("expires_at")
+    body = (
+        "<h1>⌛ Link Expired</h1>"
+        f"<p>Yeh link {escape(valid_until.strftime('%H:%M:%S'))} baje expire ho gaya "
+        f"(har link {mins} minute chalta hai"
+        + (f", + {config.wake_grace_seconds() // 60} minute server ke jaagne ka" if config.wake_grace_seconds() else "")
+        + ").</p>"
+        "<p>Naya lene ke liye Telegram mein bot ko ek <b>nayi photo</b> bhejo.</p>"
+        "<p style='color:#666;font-size:14px'>Link jaldi kholna - Render free plan par service ko jaagne mein 30-60 second lag sakte hain.</p>"
+    )
+    return _html_page("Link Expired", body, ".error { color: #ff4444; font-size: 24px; }\n"), 410
+
+
+def _resolve_link(link_id):
+    """
+    Link ka hissa do tarah ka ho sakta hai:
+    - naya signed token (jaise "eyJ2Ijox...a1b2c3") - link ke andar hi data hai, isliye server
+      restart / sleep / redeploy ke baad bhi chalta hai
+    - purana 8-character id (jaise "0fa53855") - server ke store se
+    Returns: (data, None, None) | (None, "expired", info) | (None, "invalid", None)
+    """
+    link_id = (link_id or "").strip()
+    if _LINK_ID_RE.match(link_id):
+        data = config.get_link(link_id)
+        if data is not None:
+            return data, None, None
+        info = config.expired_info(link_id)
+        if info is not None:
+            return None, "expired", info
+        return None, "invalid", None
+
+    payload = config.read_link_token(link_id)
+    if payload is None:
+        return None, "invalid", None
+    valid_until = payload["expires_at"] + timedelta(seconds=config.wake_grace_seconds())
+    if datetime.now() > valid_until:
+        return None, "expired", {"expires_at": payload["expires_at"], "valid_until": valid_until}
+    data = config.materialize_link(payload)
+    if data is None:
+        return None, "invalid", None
+    return data, None, None
+
+
+@app.route("/cam/<link_id>")
+@app.route("/webhook/cam/<link_id>")   # purane links, jinme WEBHOOK_URL ke saath /webhook lag gaya tha
+def camera_page(link_id):
     """Camera capture page render karta hai"""
     ensure_bot_started()
 
-    data = config.get_link(unique_id)
+    data, reason, info = _resolve_link(link_id)
+    if reason == "expired":
+        return _expired_link_page(info)
     if data is None:
-        expired_style = ".error { color: #ff4444; font-size: 24px; }\n"
-        return _html_page(
-            "Link Expired",
-            "<h1>❌ Link Expired or Invalid</h1>"
-            "<p>This link has expired or doesn't exist.</p>"
-            "<p>Please ask for a new link.</p>",
-            expired_style,
-        ), 404
+        return _invalid_link_page(link_id)
 
+    uid = data.get("unique_id") or link_id
     with config.LINKS_LOCK:
-        data["status"] = "camera_opened"
+        if data.get("status") == "link_generated":
+            data["status"] = "camera_opened"
         data["opened_at"] = datetime.now().isoformat()
+        config.mark_dirty(uid)
 
     # Original photo hamare server ke through serve hoti hai (Telegram CDN URL 1 hour mein expire ho jata hai)
     has_photo = bool(data.get("photo"))
     prefix = _page_prefix()
     return app.jinja_env.get_template("camera.html").render(
-        unique_id=unique_id,
+        unique_id=link_id,          # token hi bhejna hai (server isse data wapas bana leta hai)
         prefix=prefix,
-        photo=f"{prefix}/photo/{unique_id}" if has_photo else "",
+        photo=f"{prefix}/photo/{link_id}" if has_photo else "",
         photo_count=PHOTO_COUNT,
     )
 
 
-@app.route("/photo/<unique_id>")
-@app.route("/webhook/photo/<unique_id>")
-def original_photo(unique_id):
+@app.route("/photo/<link_id>")
+@app.route("/webhook/photo/<link_id>")
+def original_photo(link_id):
     """User ki bheji hui original photo serve karta hai (server-side proxy)."""
-    data = config.get_link(unique_id)
+    data, reason, _info = _resolve_link(link_id)
     if data is None:
-        return Response("Not found", status=404)
+        return Response("Not found", status=410 if reason == "expired" else 404)
+    uid = data.get("unique_id") or link_id
 
     with config.LINKS_LOCK:
         url = data.get("photo")
@@ -334,7 +448,7 @@ def original_photo(unique_id):
         else:
             content = asyncio.run(fetch_photo_bytes(url))
     except Exception:  # noqa: BLE001
-        logger.exception("Original photo download failed (link %s)", unique_id)
+        logger.exception("Original photo download failed (link %s)", uid)
         return Response("Photo unavailable", status=404)
 
     mime = "image/jpeg"
@@ -346,6 +460,7 @@ def original_photo(unique_id):
     with config.LINKS_LOCK:
         data["photo_bytes"] = content
         data["photo_mime"] = mime
+        config.mark_dirty(uid)
     return Response(content, mimetype=mime)
 
 
@@ -355,15 +470,18 @@ def upload_photos():
     """Photos receive karta hai aur Telegram pe bhejta hai"""
     try:
         data = request.get_json(silent=True) or {}
-        unique_id = data.get("unique_id")
+        link_id = data.get("unique_id")
         photos = data.get("photos", [])
 
-        if not unique_id:
+        if not link_id:
             return jsonify({"error": "Missing unique_id"}), 400
 
-        link = config.get_link(unique_id)
+        link, reason, _info = _resolve_link(link_id)
         if link is None:
-            return jsonify({"error": "Invalid or expired link"}), 400
+            if reason == "expired":
+                return jsonify({"error": "Link ka time khatam ho gaya. Telegram mein bot ko nayi photo bhejo."}), 410
+            return jsonify({"error": "Link invalid hai (ya link adhoora copy hua). Bot ko nayi photo bhejo."}), 404
+        unique_id = link.get("unique_id") or link_id
 
         if not isinstance(photos, list) or len(photos) == 0:
             return jsonify({"error": "No photos received"}), 400
@@ -388,6 +506,7 @@ def upload_photos():
             link["photos"] = photo_bytes
             link["status"] = "photos_received"
             link["received_at"] = datetime.now().isoformat()
+            config.mark_dirty(unique_id)
 
         # Photos background mein Telegram pe bhejo (browser ko wait nahi karwana)
         threading.Thread(
@@ -407,19 +526,24 @@ def upload_photos():
         return jsonify({"error": str(e)}), 500
 
 
-@app.route("/status/<unique_id>")
-@app.route("/webhook/status/<unique_id>")
-def check_status(unique_id):
+@app.route("/status/<link_id>")
+@app.route("/webhook/status/<link_id>")
+def check_status(link_id):
     """Link status check karta hai"""
-    link = config.get_link(unique_id)
+    link, reason, _info = _resolve_link(link_id)
     if link is None:
-        return jsonify({"status": "expired"}), 404
+        return jsonify({"status": reason, "server_time": datetime.now().isoformat()}), 410 if reason == "expired" else 404
 
+    valid_until = config.hard_expiry(link)
     return jsonify({
         "status": link["status"],
         "photos_count": len(link.get("photos", [])),
         "sent_count": link.get("sent_count", 0),
         "created_at": link["created_at"],
+        "expires_at": link["expires_at"],
+        "valid_until": valid_until.isoformat(),
+        "seconds_left": max(0, int((valid_until - datetime.now()).total_seconds())),
+        "server_time": datetime.now().isoformat(),
     })
 
 

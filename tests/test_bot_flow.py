@@ -117,10 +117,34 @@ def test_upload_validation():
     uid = list(config.LINKS.keys())[0]
     client = web_app.app.test_client()
     assert client.post("/upload", json={}).status_code == 400
-    assert client.post("/upload", json={"unique_id": "nope", "photos": ["x"]}).status_code == 400
+    r = client.post("/upload", json={"unique_id": "nope", "photos": ["x"]})
+    assert r.status_code == 404 and r.get_json()["error"], r.get_json()   # link hai hi nahi -> saaf message
     assert client.post("/upload", json={"unique_id": uid, "photos": []}).status_code == 400
     assert client.post("/upload", json={"unique_id": uid, "photos": ["not-a-data-url"]}).status_code == 400
     assert client.post("/upload", data="garbage", content_type="text/plain").status_code == 400
+
+
+def test_storage_and_fixlink_commands():
+    """/storage aur /fixlink - bot khud batata hai links kahan hain aur purana link zinda hai ya nahi."""
+    uid = list(config.LINKS.keys())[0]
+    link = f"https://my-app.onrender.com/cam/{config.make_link_token(config.LINKS[uid])}"
+
+    mock_telegram.push_text_update("/storage")
+    wait_for(lambda: any("Links kahan save" in c["fields"].get("text", "") for c in calls("sendMessage")),
+             what="/storage reply")
+    reply = [c for c in calls("sendMessage") if "Links kahan save" in c["fields"].get("text", "")][0]
+    assert "signed" in reply["fields"]["text"], reply["fields"]["text"]
+
+    mock_telegram.push_text_update("/fixlink " + link, user_id=222)   # link isi user ka hai
+    wait_for(lambda: any("Yeh link abhi zinda hai" in c["fields"].get("text", "") for c in calls("sendMessage")),
+             what="/fixlink reply")
+    reply = [c for c in calls("sendMessage") if "Yeh link abhi zinda hai" in c["fields"].get("text", "")][0]
+    assert "/cam/" in reply["fields"]["text"], reply["fields"]["text"]
+
+    # galat link -> saaf jawab (koi crash nahi)
+    mock_telegram.push_text_update("/fixlink https://my-app.onrender.com/cam/0fa53855", user_id=222)
+    wait_for(lambda: any("maujood nahi hai" in c["fields"].get("text", "") for c in calls("sendMessage")),
+             what="/fixlink unknown reply")
 
 
 def test_api_and_health():
