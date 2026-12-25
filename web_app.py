@@ -293,12 +293,12 @@ def run_bot_in_thread():
     thread.start()
     print("🤖 Bot started in background thread")
 
+# Bot ko immediately start karo (gunicorn ke liye)
+run_bot_in_thread()
+
 # ============ MAIN ============
 
 if __name__ == "__main__":
-    # Bot ko background mein start karo
-    run_bot_in_thread()
-    
     port = int(os.environ.get("PORT", 5000))
     print(f"🌐 Starting web server on port {port}...")
     print(f"🔗 Webhook URL: {WEBHOOK_URL}")
