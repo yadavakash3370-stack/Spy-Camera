@@ -284,9 +284,21 @@ def api_stats():
         "server_time": datetime.now().isoformat()
     })
 
+# ============ BOT RUNNER (for web service) ============
+
+def run_bot_in_thread():
+    """Bot ko thread mein run karta hai"""
+    from bot import run_bot
+    thread = threading.Thread(target=run_bot, daemon=True)
+    thread.start()
+    print("🤖 Bot started in background thread")
+
 # ============ MAIN ============
 
 if __name__ == "__main__":
+    # Bot ko background mein start karo
+    run_bot_in_thread()
+    
     port = int(os.environ.get("PORT", 5000))
     print(f"🌐 Starting web server on port {port}...")
     print(f"🔗 Webhook URL: {WEBHOOK_URL}")
