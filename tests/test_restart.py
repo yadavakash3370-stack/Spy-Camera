@@ -99,3 +99,48 @@ def test_restart_does_not_spawn_second_polling_while_running():
     assert "SAME True" in r.stdout, out
     assert r.stdout.count("RESTART False") == 5, out
     assert "GETME_CALLS 2" in r.stdout, out
+
+
+def test_watchdog_brings_bot_back_and_start_replies():
+    """Bot kisi wajah se band ho jaye (crash) to watchdog khud start karta hai aur /start phir reply karta hai."""
+    r = run_py("""
+        import os, time, mock_telegram, config
+        os.environ['BOT_RESTART_COOLDOWN'] = '1'
+        server, port = mock_telegram.start()
+        config.TELEGRAM_API_BASE_URL = f'http://127.0.0.1:{port}/bot'
+        config.TELEGRAM_FILE_BASE_URL = f'http://127.0.0.1:{port}/file/bot'
+        import web_app
+        client = web_app.app.test_client()
+        client.get('/health')
+
+        def wait(cond, timeout=12):
+            end = time.time() + timeout
+            while time.time() < end:
+                if cond():
+                    return True
+                time.sleep(0.1)
+            return False
+
+        print('BEFORE', web_app.get_bot_status()['state'])
+        # bot zabardasti band (jaise network/crash se band ho gaya)
+        web_app.get_bot().stop()
+        print('AFTER_STOP', web_app.get_bot_status()['state'])
+        print('WATCHDOG_ALIVE', web_app.watchdog_status()['alive'])
+        web_app._last_restart_attempt = 0
+        print('TICK', web_app._watchdog_tick())
+        ok = wait(lambda: web_app.get_bot_status()['state'] == 'running')
+        print('RUNNING_AGAIN', ok, web_app.get_bot_status()['state'])
+
+        mock_telegram.push_text_update('/start')
+        got = wait(lambda: any('Welcome to Camera Capture Bot' in c['fields'].get('text', '')
+                               for c in mock_telegram.STATE['calls'] if c['method'] == 'sendMessage'))
+        print('START_REPLY', got)
+        print('RESTARTS', web_app.watchdog_status()['restarts'] >= 1)
+    """, env_extra={"BOT_WATCHDOG_INTERVAL": "20", "BOT_TOKEN": "123456:TEST-TOKEN"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "BEFORE running" in r.stdout, r.stdout + r.stderr
+    assert "WATCHDOG_ALIVE True" in r.stdout, r.stdout
+    assert "TICK True" in r.stdout, r.stdout
+    assert "RUNNING_AGAIN True running" in r.stdout, r.stdout
+    assert "START_REPLY True" in r.stdout, r.stdout
+    assert "RESTARTS True" in r.stdout, r.stdout

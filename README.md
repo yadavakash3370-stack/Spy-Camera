@@ -46,6 +46,8 @@ Check karne ke liye: `https://your-app.onrender.com/health`
 | error mein `Invalid token` / `BOT_TOKEN galat` | Token galat hai | BotFather se token dobara copy karo (spaces bhi mat rehne do). |
 | error mein `Conflict 409` | Bot 2 jagah chal raha hai | Doosra Render service / local `python bot.py` band karo. Bot khud 1 minute ke andar wapas aa jayega, ya service Restart karo. |
 | `"state": "disabled"` | `DISABLE_BOT=1` set hai | Env var hatao. |
+| `/health` par `502` / page hi nahi khulta | Deploy fail hua ya service crash ho gayi | Render → Logs dekho; Deploy tab mein "Build failed" ho to log ka error bhejo. Service Restart / Manual Deploy karo. |
+| Bot **bilkul** reply nahi kar raha, `/health` par `"running": false` | Bot start hote waqt hi ruk gaya (boot par network blip / Conflict / token) | Pehle app ka URL kholo (service ko jaga do), phir `/start` bhejo. Watchdog har 20s mein khud restart karta hai - 1 minute ruk kar dobara bhejo. `bot.error` mein wajah likhi hoti hai. |
 | Link kholne par `Not Found - The requested URL was not found on the server` | URL mein extra hissa hai, jaise `.../webhook/cam/<id>` | Render → Environment → `WEBHOOK_URL` sirf `https://your-app.onrender.com` rakho (aakhir mein `/webhook` kuch mat lagao) ya delete karo. App ab `/webhook` khud hata deta hai aur `/webhook/cam/...` purane links bhi chalata hai. |
 | Link kholne par `⌛ Link Expired` | 10 minute (+ 5 min jaagne ka grace) se zyada ho gaye | Bot ko nayi photo bhejo, naya link lo. Jaldi kholna. |
 | Link kholne par `⚠️ Link Invalid or Expired` | Link adhoora copy hua, ya bahut purane (8-char id wale) format ka link hai | Telegram se poora link copy karo (lamba hota hai: `.../cam/eyJ2Ijox...`). Ya bot ko `/fixlink <link>` bhejo. |
@@ -114,6 +116,14 @@ restart ke baad chalna** (`tests/test_links.py`: naya process + khaali memory, t
 | `/status` | Bot chal raha hai ya nahi, link base URL, expiry |
 | `/storage` | Links kahan save ho rahe hain (disk / tmp / memory) + Render disk kaise lagayein |
 | `/fixlink <link ya id>` | Purana link check karo: zinda ho to naya (sahi) link milta hai |
+
+## Bot ruk na jaye (watchdog)
+
+Render free plan par koi cron/worker nahi hota, isliye pehle bot agar boot par ek baar fail ho jata
+to hamesha chup reh jata tha. Ab app ke andar ek **watchdog** hai (`BOT_WATCHDOG_INTERVAL`, default
+20 second): bot zinda nahi to khud `restart` karta hai, aur `start` ke waqt Telegram/network error
+par 3 baar retry hota hai (2s, 4s, 8s). Status: `/health` ka `watchdog` (restarts, last_fix) aur
+home page par "Watchdog" line.
 
 ## Limits (jaan lo)
 

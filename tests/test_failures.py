@@ -14,6 +14,7 @@ def run_py(code, env_extra=None, timeout=40):
     if env_extra:
         env.update(env_extra)
     env.setdefault("BOT_RESTART_COOLDOWN", "1")
+    env.setdefault("BOT_WATCHDOG_INTERVAL", "0")   # tests deterministic rahen (watchdog alag test)
     return subprocess.run([PY, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=timeout, env=env, cwd=ROOT)
 
 

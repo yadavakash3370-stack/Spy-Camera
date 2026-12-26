@@ -19,9 +19,12 @@ services:
         generateValue: true
       # Link kitni der chale (default 10 min + 5 min jaagne ka grace)
       - key: LINK_EXPIRY_MINUTES
-        value: 10
+        value: "10"
       - key: LINK_WAKE_GRACE_SECONDS
-        value: 300
+        value: "300"
       # auto: Render disk /var/data mila to wahan SQLite file, warna /tmp
       - key: LINK_STORE
-        value: auto
+        value: "auto"
+      # Watchdog: bot kisi wajah se ruk jaye to itne second mein khud dobara start (0 = band)
+      - key: BOT_WATCHDOG_INTERVAL
+        value: "20"

@@ -164,6 +164,72 @@ def ensure_bot_started():
     restart_bot()
 
 
+# ============ BOT WATCHDOG ============
+# Render free plan par koi cron/worker nahi hota. Pehle bot agar kisi wajah se ek baar ruk jata
+# (boot par network blip, Telegram Conflict, error) to sirf aane wali requests use uthaati thi -
+# koi request na aaye to bot hamesha ke liye chup ho jata tha ("/start par koi reply nahi").
+# Ab ek background watchdog hai: har 20 second mein dekhta hai, bot zinda nahi to khud start karta hai.
+
+_WATCHDOG_INTERVAL = int(os.environ.get("BOT_WATCHDOG_INTERVAL") or "20")   # 0 = band
+_watchdog_thread = None
+_watchdog_restarts = 0
+_watchdog_last_fix = None
+
+
+def _watchdog_tick() -> bool:
+    """Ek baar check: bot chal raha hai? Nahi to dobara start karo. Returns: restart kiya ya nahi."""
+    global _watchdog_restarts, _watchdog_last_fix
+    if _bot_disabled or _WATCHDOG_INTERVAL <= 0 or config.missing_config():
+        return False
+    service = _bot_service
+    if service is None:
+        start_bot()
+        return True
+    if service.state in ("starting", "running") or service.is_alive():
+        return False
+    if time.monotonic() - _last_restart_attempt < _RESTART_COOLDOWN_SECONDS:
+        return False
+    logger.warning(
+        "🩺 Watchdog: bot '%s' hai (error: %s) - dobara start kar raha hoon",
+        service.state, service.last_error,
+    )
+    started = restart_bot()
+    if started:
+        _watchdog_restarts += 1
+        _watchdog_last_fix = datetime.now().isoformat()
+    return started
+
+
+def _watchdog_loop():
+    while True:
+        try:
+            _watchdog_tick()
+        except Exception:  # noqa: BLE001
+            logger.exception("Bot watchdog mein error")
+        time.sleep(max(5, _WATCHDOG_INTERVAL))
+
+
+def start_watchdog():
+    """Background watchdog (ek hi baar chalu hota hai)."""
+    global _watchdog_thread
+    if _bot_disabled or _WATCHDOG_INTERVAL <= 0:
+        return
+    if _watchdog_thread is not None and _watchdog_thread.is_alive():
+        return
+    _watchdog_thread = threading.Thread(target=_watchdog_loop, name="bot-watchdog", daemon=True)
+    _watchdog_thread.start()
+    logger.info("🩺 Bot watchdog chalu (har %ss check)", _WATCHDOG_INTERVAL)
+
+
+def watchdog_status() -> dict:
+    return {
+        "interval_seconds": _WATCHDOG_INTERVAL,
+        "alive": bool(_watchdog_thread and _watchdog_thread.is_alive()),
+        "restarts": _watchdog_restarts,
+        "last_fix": _watchdog_last_fix,
+    }
+
+
 # ============ HELPERS ============
 
 @app.before_request
@@ -242,12 +308,22 @@ def home():
         f'<div class="status"><h2>{bot_line}</h2>{error_html}{warning_html}'
         f"<p>Active links: {_active_links_count()}</p>"
         f"<p>Link store: {escape(_storage_line())}</p>"
+        f"<p>Watchdog: {escape(_watchdog_line())}</p>"
         f"<p>Link expiry: {config.LINK_EXPIRY_MINUTES} min (+ {config.wake_grace_seconds() // 60} min jaagne ka extra)</p>"
         f"<p>Link base URL: {escape(config.web_base_url())}</p>"
         f"<p>Server time: {server_time}</p>"
         '<p><a href="/health">/health</a></p></div>'
     )
     return _html_page("Telegram Camera Bot", body)
+
+
+def _watchdog_line() -> str:
+    st = watchdog_status()
+    if st["interval_seconds"] <= 0:
+        return "band (BOT_WATCHDOG_INTERVAL=0)"
+    state = "chalu" if st["alive"] else "band"
+    extra = f", {st['restarts']} baar bot ko wapas laaya" if st["restarts"] else ""
+    return f"{state} (har {st['interval_seconds']}s check{extra})"
 
 
 def _storage_line() -> str:
@@ -307,6 +383,7 @@ def health():
         "link_base_url": config.web_base_url(),
         "active_links": _active_links_count(),
         "link_store": config.storage_status(),
+        "watchdog": watchdog_status(),
         "link_expiry_minutes": config.LINK_EXPIRY_MINUTES,
         "runtime": config.render_runtime(),
         "server_time": datetime.now().isoformat(),
@@ -595,6 +672,7 @@ def api_stats():
 # (zyada workers = zyada polling = Telegram Conflict).
 
 ensure_bot_started()
+start_watchdog()     # bot kisi bhi wajah se ruk jaye to khud wapas aata rahe
 
 
 if __name__ == "__main__":

@@ -557,7 +557,7 @@ class BotService:
             application = build_application()
             application._bot_service = self       # commands ko service chahiye (jaise /status)
             self.application = application
-            me = await prepare_polling(application)
+            me = await self._prepare_with_retry(application)
         except InvalidToken:
             self._fail(
                 "BOT_TOKEN galat hai (Telegram ne 'Unauthorized: Invalid token' bola). "
@@ -609,6 +609,28 @@ class BotService:
                 self._fail(self._fatal_message)
         finally:
             await self._shutdown_quietly()
+
+    async def _prepare_with_retry(self, application, attempts=3):
+        """
+        Boot par Telegram/network ek do baar fail ho sakta hai (Render cold start, DNS). Aise
+        transient error par turant 'error' state mein na jao - thoda ruk kar dobara try karo.
+        """
+        delay = 2
+        for attempt in range(1, attempts + 1):
+            try:
+                return await prepare_polling(application)
+            except (InvalidToken, Conflict):
+                raise                      # yeh retry se theek nahi honge
+            except TelegramError as exc:
+                if attempt == attempts:
+                    raise
+                logger.warning(
+                    "⚠️ Telegram se connect nahi hua (%s) - %ss baad dobara koshish (%d/%d)",
+                    exc, delay, attempt, attempts,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 15)
+        return await prepare_polling(application)
 
     def _on_polling_error(self, error: TelegramError):
         """

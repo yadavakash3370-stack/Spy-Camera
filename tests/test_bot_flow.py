@@ -17,6 +17,7 @@ os.environ["TELEGRAM_API_BASE_URL"] = BASE + "/bot"
 os.environ["TELEGRAM_FILE_BASE_URL"] = BASE + "/file/bot"
 os.environ["BOT_TOKEN"] = "123456:TEST-TOKEN"
 os.environ["WEBHOOK_URL"] = "https://my-app.onrender.com"
+os.environ["BOT_WATCHDOG_INTERVAL"] = "0"   # tests deterministic (watchdog apna alag test)
 os.environ.pop("DISABLE_BOT", None)
 os.environ.pop("RENDER_EXTERNAL_URL", None)
 
