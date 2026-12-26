@@ -51,6 +51,18 @@ import config
 
 logger = logging.getLogger("telegram_camera_bot")
 
+# Chal raha BotService. Pehle ise `application._bot_service = self` se rakhte the, par naye
+# python-telegram-bot / Python par `Application` ke paas `__dict__` nahi hota aur woh line
+# AttributeError deti hai:
+#   "'Application' object has no attribute '_bot_service' and no __dict__ for setting new attributes"
+# Isi wajah se Render par bot start hi nahi hota tha (state "error", /start par koi reply nahi).
+_CURRENT_SERVICE = None
+
+
+def current_service():
+    """Abhi chal raha BotService (ya None)."""
+    return _CURRENT_SERVICE
+
 PHOTO_COUNT = 20  # camera page jitni photos capture karta hai
 TELEGRAM_COMMANDS = [
     BotCommand("start", "Bot shuru karein"),
@@ -547,15 +559,19 @@ class BotService:
             finally:
                 loop.close()
                 self.running = False
+                global _CURRENT_SERVICE
+                if _CURRENT_SERVICE is self:
+                    _CURRENT_SERVICE = None
                 self._started.set()  # kisi bhi haal mein start() ko atakne mat do
                 if self.state != "error":
                     self.state = "stopped"
 
     async def _serve(self):
+        global _CURRENT_SERVICE
         self._stop_event = asyncio.Event()
         try:
             application = build_application()
-            application._bot_service = self       # commands ko service chahiye (jaise /status)
+            _CURRENT_SERVICE = self       # module-level (Application par attribute set nahi karte)
             self.application = application
             me = await self._prepare_with_retry(application)
         except InvalidToken:

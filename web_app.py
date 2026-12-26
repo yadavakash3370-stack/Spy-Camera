@@ -222,9 +222,14 @@ def start_watchdog():
 
 
 def watchdog_status() -> dict:
+    """Watchdog ka status. Thread mar gaya ho to yahin se dobara chalu kar dete hain (self-heal)."""
+    alive = bool(_watchdog_thread and _watchdog_thread.is_alive())
+    if not alive and not _bot_disabled and _WATCHDOG_INTERVAL > 0:
+        start_watchdog()
+        alive = bool(_watchdog_thread and _watchdog_thread.is_alive())
     return {
         "interval_seconds": _WATCHDOG_INTERVAL,
-        "alive": bool(_watchdog_thread and _watchdog_thread.is_alive()),
+        "alive": alive,
         "restarts": _watchdog_restarts,
         "last_fix": _watchdog_last_fix,
     }
@@ -243,6 +248,25 @@ def _before_request():
         config.refresh_links()
     except Exception:  # noqa: BLE001
         logger.exception("Link store refresh nahi ho paaya")
+    _tick_watchdog_if_due()
+
+
+_last_watchdog_tick = 0.0
+
+
+def _tick_watchdog_if_due():
+    """Request aane par bhi (har ~15s) bot ko check karo - thread par hi depend na raho."""
+    global _last_watchdog_tick
+    if _bot_disabled or _WATCHDOG_INTERVAL <= 0:
+        return
+    now = time.monotonic()
+    if now - _last_watchdog_tick < 15:
+        return
+    _last_watchdog_tick = now
+    try:
+        _watchdog_tick()
+    except Exception:  # noqa: BLE001
+        logger.exception("Watchdog tick (request) mein error")
 
 
 def _active_links_count() -> int:

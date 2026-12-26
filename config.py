@@ -546,7 +546,10 @@ def storage_status() -> dict:
         "error": DB_ERROR,
     }
     if STORAGE_KIND == "temp":
-        info["note"] = "/tmp file - service ke sleep/restart tak links bache rehte hain (Render persistent disk set karo to hamesha)"
+        info["note"] = (
+            "/tmp file (best effort) - asli bachav signed link token hai, isliye restart ke baad bhi "
+            "link chalta hai. Hamesha ke liye Render disk /var/data mount karo."
+        )
     return info
 
 
