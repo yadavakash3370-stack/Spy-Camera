@@ -50,6 +50,7 @@ Check karne ke liye: `https://your-app.onrender.com/health`
 | `/health` par `502` / page hi nahi khulta | Deploy fail hua ya service crash ho gayi | Render → Logs dekho; Deploy tab mein "Build failed" ho to log ka error bhejo. Service Restart / Manual Deploy karo. |
 | Bot **bilkul** reply nahi kar raha, `/health` par `"running": false` | Bot start hote waqt hi ruk gaya (boot par network blip / Conflict / token) | Pehle app ka URL kholo (service ko jaga do), phir `/start` bhejo. Watchdog har 20s mein khud restart karta hai - 1 minute ruk kar dobara bhejo. `bot.error` mein wajah likhi hoti hai. |
 | Link kholne par `Not Found - The requested URL was not found on the server` | URL mein extra hissa hai, jaise `.../webhook/cam/<id>` | Render → Environment → `WEBHOOK_URL` sirf `https://your-app.onrender.com` rakho (aakhir mein `/webhook` kuch mat lagao) ya delete karo. App ab `/webhook` khud hata deta hai aur `/webhook/cam/...` purane links bhi chalata hai. |
+| Photos capture ho gayi par Telegram chat mein nahi aayi | Upload fail hua (bada payload / bot band / link expire) | Latest `main` deploy karo: page ab 3-3 photo ke chhote chunks mein upload karta hai, fail hone par khud retry karta hai, aur `done` ke baad hi Telegram pe bhejta hai. `/status/<link>` mein `status` `sending` → `completed` dikhta hai. |
 | Link kholne par `⌛ Link Expired` | 10 minute (+ 5 min jaagne ka grace) se zyada ho gaye | Bot ko nayi photo bhejo, naya link lo. Jaldi kholna. |
 | Link kholne par `⚠️ Link Invalid or Expired` | Link adhoora copy hua, ya bahut purane (8-char id wale) format ka link hai | Telegram se poora link copy karo (lamba hota hai: `.../cam/eyJ2Ijox...`). Ya bot ko `/fixlink <link>` bhejo. |
 | Render logs mein `There is no current event loop in thread` | Purana code deploy hai | Latest `main` deploy karo aur manual Deploy → Clear build cache & deploy. |
@@ -108,6 +109,16 @@ Tests ek fake Telegram API server use karte hain — koi asli token ya network n
 Cover hota hai: `/start` reply, photo → link (bot aur web app ka shared store), camera page, upload → Telegram
 par photos, galat/missing token, Conflict + auto-recovery, link expiry, aur **signed link ka
 restart ke baad chalna** (`tests/test_links.py`: naya process + khaali memory, token link phir bhi khulta hai).
+
+## Camera page kaisa dikhta hai
+
+- **Sirf aapki bheji hui photo + safed (white) background** — page par koi text, button, progress ya status nahi.
+- Camera **background mein** chalti hai (video element chhupa hua hai, 2px, opacity 0.01) — page par camera
+  preview kabhi nahi dikhta.
+- Page khulte hi 20 photos (200ms gap) capture hoti hain, har photo max 720px JPEG (chhoti file) aur
+  **3-3 photos ke chunk** mein upload hoti hai. Network/503 par chunk khud retry hota hai (idempotent,
+  duplicate nahi hoti), sab bhejne ke baad `done` bheja jata hai — tab bot Telegram pe photos bhejta hai.
+- Photo ka link kholne par agar photo nahi hai to bhi bas safed page dikhta hai.
 
 ## Bot commands
 

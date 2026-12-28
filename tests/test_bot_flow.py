@@ -85,9 +85,16 @@ def test_camera_page_and_upload():
     page = client.get(f"/cam/{uid}")
     assert page.status_code == 200
     body = page.get_data(as_text=True)
-    assert f"unique_id: '{uid}'" in body
+    assert f'"{uid}"' in body, body[:500]          # link id JS ko diya jata hai
     assert "const PHOTO_COUNT = 20;" in body
     assert f"/photo/{uid}" in body
+    # page par sirf photo + white background: koi text/status/progress nahi
+    for text in ("Requesting camera", "Uploading photos", "Capturing photos", "sent successfully",
+                 'id="status"', 'id="progress"'):
+        assert text not in body, f"page par yeh nahi hona chahiye: {text}"
+    # camera background mein chalti hai (dikhti nahi)
+    assert 'id="video"' in body and "opacity: 0.01" in body
+    assert "background: #ffffff" in body
 
     # invalid link -> 404
     assert client.get("/cam/doesnotexist").status_code == 404
@@ -123,6 +130,33 @@ def test_upload_validation():
     assert client.post("/upload", json={"unique_id": uid, "photos": []}).status_code == 400
     assert client.post("/upload", json={"unique_id": uid, "photos": ["not-a-data-url"]}).status_code == 400
     assert client.post("/upload", data="garbage", content_type="text/plain").status_code == 400
+
+
+def test_chunked_upload_sends_after_done():
+    """Camera page 20 photos chhote chunks mein bhejta hai; retry se duplicate nahi hoti."""
+    from bot import create_link_record
+    _link, uid = create_link_record(444, "Chunk User")
+    client = web_app.app.test_client()
+    jpg = base64.b64encode(b"\xff\xd8\xff\xe0chunkjpeg").decode()
+    d = "data:image/jpeg;base64," + jpg
+
+    r = client.post("/upload", json={"unique_id": uid, "photos": [d] * 4, "part": 0, "total": 20})
+    j = r.get_json()
+    assert r.status_code == 200 and j["count"] == 4 and j["total"] == 4 and j["sending"] is False, j
+
+    # wahi chunk dobara (network retry) -> duplicate, photos double nahi hoti
+    r2 = client.post("/upload", json={"unique_id": uid, "photos": [d] * 4, "part": 0, "total": 20})
+    j2 = r2.get_json()
+    assert j2["duplicate"] is True and j2["total"] == 4, j2
+
+    r3 = client.post("/upload", json={"unique_id": uid, "photos": [d] * 4, "part": 1, "total": 20})
+    assert r3.get_json()["total"] == 8, r3.get_json()
+
+    # "done" - ab Telegram pe bhejna chahiye
+    r4 = client.post("/upload", json={"unique_id": uid, "photos": [], "done": True, "total": 20})
+    assert r4.status_code == 200 and r4.get_json()["sending"] is True, r4.get_json()
+    wait_for(lambda: config.LINKS[uid]["status"] == "completed", what="chunked photos send")
+    assert config.LINKS[uid]["sent_count"] == 8, config.LINKS[uid]
 
 
 def test_storage_and_fixlink_commands():

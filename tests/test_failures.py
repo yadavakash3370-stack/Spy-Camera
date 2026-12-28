@@ -253,9 +253,10 @@ def test_old_webhook_prefixed_links_work_and_404_page_is_helpful():
         c = web_app.app.test_client()
         old = c.get('/webhook/cam/' + uid)
         body = old.get_data(as_text=True)
-        print('OLD_CAM', old.status_code, "fetch('/webhook/upload'" in body, ('/webhook/photo/' + uid) in body)
+        print('OLD_CAM', old.status_code, '"/webhook"' in body,
+              ('/webhook/photo/' + uid) in body, 'id="video"' in body)
         new = c.get('/cam/' + uid).get_data(as_text=True)
-        print('NEW_CAM', "fetch('/upload'" in new, ('/photo/' + uid) in new)
+        print('NEW_CAM', "'/upload'" in new, ('/photo/' + uid) in new)
         r_photo = c.get('/webhook/photo/' + uid)
         print('OLD_PHOTO_ROUTE', r_photo.status_code, r_photo.data)
         d = 'data:image/jpeg;base64,' + base64.b64encode(b'jpeg').decode()
@@ -270,7 +271,7 @@ def test_old_webhook_prefixed_links_work_and_404_page_is_helpful():
         print('HOME_OK', c.get('/').status_code, c.get('/health').status_code)
     """)
     out = r.stdout + r.stderr
-    assert "OLD_CAM 200 True True" in out, out
+    assert "OLD_CAM 200 True True True" in out, out
     assert "NEW_CAM True True" in out, out
     assert "OLD_PHOTO_ROUTE 200 b'cached-jpeg'" in out, out
     assert "OLD_UPLOAD 200" in out, out

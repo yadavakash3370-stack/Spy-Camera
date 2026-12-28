@@ -488,7 +488,8 @@ async def send_photos_to_user(unique_id):
 
     with config.LINKS_LOCK:
         if unique_id in config.LINKS:
-            config.LINKS[unique_id]["status"] = "completed"
+            # Kuch bhi na ja paaya to "completed" mat likho - warna pata hi nahi chalega
+            config.LINKS[unique_id]["status"] = "completed" if sent else "send_failed"
             config.LINKS[unique_id]["sent_count"] = sent
             config.mark_dirty(unique_id)
 

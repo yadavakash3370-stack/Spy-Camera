@@ -67,7 +67,7 @@ def test_signed_link_works_after_restart_without_any_disk():
         c = web_app.app.test_client()
         page = c.get('/cam/{token}')
         html = page.get_data(as_text=True)
-        print('CAM', page.status_code, 'Camera Capture' in html)
+        print('CAM', page.status_code, 'id="video"' in html and 'background: #ffffff' in html)
         print('PHOTO_ROUTE', f'/photo/{token}' in html)
         print('STATUS', c.get('/status/{token}').status_code, c.get('/status/{token}').get_json()['status'])
         print('RELOADED', len(config.LINKS))

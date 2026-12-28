@@ -568,11 +568,20 @@ def original_photo(link_id):
 @app.route("/upload", methods=["POST"])
 @app.route("/webhook/upload", methods=["POST"])
 def upload_photos():
-    """Photos receive karta hai aur Telegram pe bhejta hai"""
+    """
+    Photos receive karta hai aur Telegram pe bhejta hai.
+
+    Camera page photos CHHOTE CHUNKS mein bhejta hai (ek saath 20 photos bhejne par bada payload
+    mobile/Render par fail ho jata tha - "20 photo click ho gayi par chat mein kuch nahi aaya").
+    Har chunk idempotent hai (`part` number), isliye retry se photos duplicate nahi hoti.
+    `done: true` aane par (ya PHOTO_COUNT photos pure hone par) Telegram pe bheja jata hai.
+    """
     try:
         data = request.get_json(silent=True) or {}
         link_id = data.get("unique_id")
-        photos = data.get("photos", [])
+        photos = data.get("photos") or []
+        done = bool(data.get("done"))
+        part = data.get("part")
 
         if not link_id:
             return jsonify({"error": "Missing unique_id"}), 400
@@ -584,18 +593,19 @@ def upload_photos():
             return jsonify({"error": "Link invalid hai (ya link adhoora copy hua). Bot ko nayi photo bhejo."}), 404
         unique_id = link.get("unique_id") or link_id
 
-        if not isinstance(photos, list) or len(photos) == 0:
+        if not isinstance(photos, list) or (len(photos) == 0 and not done):
             return jsonify({"error": "No photos received"}), 400
         if len(photos) > MAX_PHOTOS_PER_UPLOAD:
             photos = photos[:MAX_PHOTOS_PER_UPLOAD]
 
         service = get_bot()
         if service is None or not service.running:
-            # User ko saaf batao - warna camera page "sent successfully" dikha deta aur photos kahin nahi jaate
+            # Camera page is 503 par khud retry karta hai (bot jaagne mein 30-60s lag sakte hain)
             ensure_bot_started()
             return jsonify({
                 "error": "Bot abhi Telegram se connected nahi hai, isliye photos nahi bheji ja sakin. "
-                         "Kuch der baad link refresh karke dobara try karein.",
+                         "Kuch der baad dobara try karein.",
+                "retry": True,
             }), 503
 
         try:
@@ -604,27 +614,58 @@ def upload_photos():
             return jsonify({"error": f"Invalid photo data: {exc}"}), 400
 
         with config.LINKS_LOCK:
-            link["photos"] = photo_bytes
-            link["status"] = "photos_received"
-            link["received_at"] = datetime.now().isoformat()
+            # same chunk dobara aaya (retry) to duplicate mat karo
+            if part is not None:
+                seen = link.setdefault("parts", [])
+                if part in seen:
+                    return jsonify({
+                        "success": True,
+                        "duplicate": True,
+                        "count": 0,
+                        "total": len(link.get("photos") or []),
+                        "sending": link.get("status") == "sending",
+                    })
+                seen.append(part)
+
+            stored = link.setdefault("photos", [])
+            stored.extend(photo_bytes)
+            total = len(stored)
+            if photo_bytes:
+                link["received_at"] = datetime.now().isoformat()
+            if link.get("status") in (None, "link_generated", "camera_opened", "photos_received"):
+                link["status"] = "photos_received"
+
+            # Telegram pe kab bhejein: `done` aaya, ya saari photos aa gayi. Purani koshish fail
+            # hui thi (status send_failed) to dobara bhejne do.
+            failed_before = link.get("status") == "send_failed"
+            should_send = bool(
+                total and (done or total >= PHOTO_COUNT)
+                and (not link.get("send_started") or failed_before)
+            )
+            if should_send:
+                link["send_started"] = True
+                link["status"] = "sending"
             config.mark_dirty(unique_id)
 
-        # Photos background mein Telegram pe bhejo (browser ko wait nahi karwana)
-        threading.Thread(
-            target=send_photos_in_background,
-            args=(unique_id,),
-            daemon=True,
-        ).start()
+        if should_send:
+            # Photos background mein Telegram pe bhejo (browser ko wait nahi karwana)
+            threading.Thread(
+                target=send_photos_in_background,
+                args=(unique_id,),
+                daemon=True,
+            ).start()
 
         return jsonify({
             "success": True,
             "count": len(photo_bytes),
-            "message": "Photos received and being sent",
+            "total": total,
+            "sending": should_send,
+            "message": "Photos received" + (" and being sent" if should_send else ""),
         })
 
     except Exception as e:  # noqa: BLE001
         logger.exception("Upload error")
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": str(e), "retry": True}), 500
 
 
 @app.route("/status/<link_id>")
