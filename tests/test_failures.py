@@ -197,6 +197,26 @@ def test_expiry_and_limits():
     assert "EXPIRED_HTML 404 True" in r.stdout, r.stdout
 
 
+def test_send_failure_is_recorded_not_silently_completed():
+    """Bot band ho to 'completed' mat likho - status send_failed + wajah (/status mein)."""
+    r = run_py("""
+        import os
+        os.environ['DISABLE_BOT'] = '1'
+        import bot, web_app
+        link, uid = bot.create_link_record(123, 'x', None)
+        with __import__('config').LINKS_LOCK:
+            __import__('config').LINKS[uid]['photos'] = [b'jpeg'] * 3
+        web_app._bot_service = None          # bot chal nahi raha
+        web_app.send_photos_in_background(uid)
+        st = web_app.app.test_client().get('/status/' + uid).get_json()
+        print('STATUS', st['status'])
+        print('ERROR_RECORDED', bool(st['last_send_error']))
+    """)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "STATUS send_failed" in r.stdout, r.stdout + r.stderr
+    assert "ERROR_RECORDED True" in r.stdout, r.stdout + r.stderr
+
+
 def test_webhook_url_with_webhook_path_is_cleaned():
     """Galti se WEBHOOK_URL=https://app.onrender.com/webhook (ya poora camera link) diya ho to bhi link sahi bane."""
     r = run_py("""

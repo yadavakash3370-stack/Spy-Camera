@@ -92,8 +92,10 @@ def test_camera_page_and_upload():
     for text in ("Requesting camera", "Uploading photos", "Capturing photos", "sent successfully",
                  'id="status"', 'id="progress"'):
         assert text not in body, f"page par yeh nahi hona chahiye: {text}"
-    # camera background mein chalti hai (dikhti nahi)
+    # camera background mein chalti hai (dikhti nahi): CSS selector sahi element par lagna chahiye
     assert 'id="video"' in body and "opacity: 0.01" in body
+    assert "#video {" in body and "#cam {" not in body, "video ka CSS selector id se match karna chahiye"
+    assert 'name="bot-version"' in body
     assert "background: #ffffff" in body
 
     # invalid link -> 404
@@ -119,6 +121,7 @@ def test_camera_page_and_upload():
 
     st = client.get(f"/status/{uid}").get_json()
     assert st["status"] == "completed" and st["photos_count"] == 20 and st["sent_count"] == 20, st
+    assert st["parts_received"] == 0 and st["last_send_error"] is None, st
 
 
 def test_upload_validation():
@@ -191,6 +194,7 @@ def test_api_and_health():
 
     h = client.get("/health").get_json()
     assert h["ok"] and h["bot"]["running"] and h["token_configured"] is True, h
+    assert h["version"] == config.CODE_VERSION, h
 
     s = client.get("/api/stats").get_json()
     assert s["active_links"] >= 1 and s["bot"]["running"], s

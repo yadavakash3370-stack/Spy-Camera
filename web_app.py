@@ -294,12 +294,26 @@ def send_photos_in_background(unique_id):
     service = get_bot()
     if service is None or not service.running:
         logger.error("Photos bheji nahi ja sakin: bot chal nahi raha (link %s)", unique_id)
+        _record_send_error(unique_id, "Bot Telegram se connected nahi hai")
         return
     try:
         sent = service.run_coroutine(send_photos_to_user(unique_id), timeout=180)
         logger.info("Background send complete: %d photos for %s", sent, unique_id)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
         logger.exception("Photos bhejne mein error (link %s)", unique_id)
+        _record_send_error(unique_id, str(exc))
+
+
+def _record_send_error(unique_id, message):
+    """Send fail hone ki wajah record karo - /status aur camera page (debug) mein dikhti hai."""
+    with config.LINKS_LOCK:
+        data = config.LINKS.get(unique_id)
+        if data is None:
+            return
+        data["last_send_error"] = message[:500]
+        if data.get("status") != "completed":
+            data["status"] = "send_failed"
+        config.mark_dirty(unique_id)
 
 
 # ============ ROUTES ============
@@ -407,6 +421,7 @@ def health():
         "link_base_url": config.web_base_url(),
         "active_links": _active_links_count(),
         "link_store": config.storage_status(),
+        "version": config.CODE_VERSION,
         "watchdog": watchdog_status(),
         "link_expiry_minutes": config.LINK_EXPIRY_MINUTES,
         "runtime": config.render_runtime(),
@@ -521,6 +536,7 @@ def camera_page(link_id):
         prefix=prefix,
         photo=f"{prefix}/photo/{link_id}" if has_photo else "",
         photo_count=PHOTO_COUNT,
+        version=config.CODE_VERSION,
     )
 
 
@@ -681,6 +697,10 @@ def check_status(link_id):
         "status": link["status"],
         "photos_count": len(link.get("photos", [])),
         "sent_count": link.get("sent_count", 0),
+        "parts_received": len(link.get("parts") or []),
+        "sending": bool(link.get("send_started")) and link.get("status") == "sending",
+        "last_send_error": link.get("last_send_error"),
+        "version": config.CODE_VERSION,
         "created_at": link["created_at"],
         "expires_at": link["expires_at"],
         "valid_until": valid_until.isoformat(),

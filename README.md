@@ -119,6 +119,12 @@ restart ke baad chalna** (`tests/test_links.py`: naya process + khaali memory, t
   **3-3 photos ke chunk** mein upload hoti hai. Network/503 par chunk khud retry hota hai (idempotent,
   duplicate nahi hoti), sab bhejne ke baad `done` bheja jata hai — tab bot Telegram pe photos bhejta hai.
 - Photo ka link kholne par agar photo nahi hai to bhi bas safed page dikhta hai.
+- Kuch samajh na aaye to link ke aakhir mein `?debug=1` laga do
+  (jaise `.../cam/<link>?debug=1`) — tab page ke neeche chhota black box khulta hai jisme dikhta hai:
+  kitni photos capture hui, kaunsa chunk bheja gaya, server ka jawab, `/status` ka `completed/send_failed`
+  aur error. Normal page par woh box nahi dikhta.
+- `/health` mein `version` dikhta hai (`2026-12-28.2`) — isse pata chalta hai ki Render par naya code
+  chala hai ya purana (browser cache / purana deploy).
 
 ## Bot commands
 
