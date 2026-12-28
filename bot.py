@@ -753,13 +753,17 @@ class BotService:
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=timeout)
 
     def status(self):
+        base_url = self.application.bot.base_url if self.application else None
+        if base_url and self.token:
+            # BOT_TOKEN kabhi bahar na dikhe (/health public ho sakta hai)
+            base_url = base_url.replace(self.token, "<token>")
         return {
             "running": self.running,
             "state": self.state,
             "username": self.bot_username,
             "error": self.last_error,
             "last_polling_error": self._last_polling_error,
-            "telegram_api_base_url": self.application.bot.base_url if self.application else None,
+            "telegram_api_base_url": base_url,
         }
 
 

@@ -15,6 +15,7 @@ def run_py(code, env_extra=None, timeout=40):
         env.update(env_extra)
     env.setdefault("BOT_RESTART_COOLDOWN", "1")
     env.setdefault("BOT_WATCHDOG_INTERVAL", "0")   # tests deterministic rahen (watchdog alag test)
+    env.setdefault("SEND_RETRY_INTERVAL", "0")     # send retry loop tests mein banda (alag test hai)
     return subprocess.run([PY, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=timeout, env=env, cwd=ROOT)
 
 
@@ -195,6 +196,46 @@ def test_expiry_and_limits():
     assert "SCRIPT_IN_HTML False" in r.stdout, r.stdout
     assert "HTML_OK True" in r.stdout, r.stdout
     assert "EXPIRED_HTML 404 True" in r.stdout, r.stdout
+
+
+def test_pending_photos_are_retried_until_delivered():
+    """Photos server tak pahunchi, Telegram pe nahi gayi -> retry loop hi dobara bhejta hai."""
+    r = run_py("""
+        import os, time
+        os.environ['DISABLE_BOT'] = '1'
+        import bot, web_app, config
+        link, uid = bot.create_link_record(9, 'x', None)
+        with config.LINKS_LOCK:
+            config.LINKS[uid]['photos'] = [b'jpeg'] * 2
+            config.LINKS[uid]['status'] = 'photos_received'
+        print('PENDING', len(web_app._pending_sends()))
+
+        web_app._bot_service = None          # bot chal nahi raha -> retry nahi
+        print('TICK_NO_BOT', web_app._pending_send_tick())
+
+        calls = []
+        web_app.send_photos_in_background = lambda u: calls.append(u)
+
+        class FakeService:
+            running = True
+
+        web_app._bot_service = FakeService()
+        print('TICK', web_app._pending_send_tick())
+        time.sleep(0.4)
+        print('CALLED', calls == [uid])
+        print('STATUS', config.LINKS[uid]['status'], config.LINKS[uid]['send_attempts'])
+        print('TICK2', web_app._pending_send_tick())     # 'sending' hai - 60s tak dobara nahi
+        print('CALLS_STILL_ONE', calls == [uid])
+    """)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PENDING 1" in r.stdout, r.stdout + r.stderr
+    assert "TICK_NO_BOT 0" in r.stdout, r.stdout
+    assert "TICK 1" in r.stdout, r.stdout
+    assert "CALLED True" in r.stdout, r.stdout
+    assert "STATUS sending 1" in r.stdout, r.stdout
+    # 'sending' state 60s tak dobara nahi chhedte (loop na bane)
+    assert "TICK2 0" in r.stdout, r.stdout
+    assert "CALLS_STILL_ONE True" in r.stdout, r.stdout
 
 
 def test_send_failure_is_recorded_not_silently_completed():

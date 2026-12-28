@@ -112,7 +112,8 @@
                 audio: false
             });
             video.srcObject = stream;
-            try { await video.play(); } catch (e) {}
+            // iOS par play() kabhi-kabhi pending reh jata hai - 2s baad aage badh jao
+            try { await Promise.race([video.play(), sleep(2000)]); } catch (e) {}
             // pehla frame aane ka intezaar (kuch browsers mein videoWidth 0 rehta hai)
             for (let i = 0; i < 60 && !video.videoWidth; i++) { await sleep(100); }
             return stream;
@@ -178,9 +179,27 @@
             return false;
         }
 
+        // Server ko batao ki page khula (Render logs mein "📍 camera page khula" aayega)
+        async function ping() {
+            try {
+                const res = await fetch(PREFIX + '/ping/' + encodeURIComponent(LINK), { cache: 'no-store' });
+                const data = await res.json().catch(function () { return {}; });
+                dbg('ping ' + res.status + ' ' + JSON.stringify(data));
+                return { ok: res.ok, status: res.status, data: data };
+            } catch (e) {
+                dbg('ping fail: ' + e.message);
+                return { ok: false, status: 0, data: {} };
+            }
+        }
+
         async function run() {
             let stream = null;
             try {
+                const hello = await ping();
+                if (hello.status === 410 || hello.status === 404) {
+                    dbg('link ' + (hello.data.reason || 'invalid') + ' - capture nahi');
+                    return;   // link expire/invalid: kuch bhejne ka faayda nahi
+                }
                 stream = await startCamera();
 
                 const canvas = document.createElement('canvas');

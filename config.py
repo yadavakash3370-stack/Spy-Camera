@@ -91,7 +91,7 @@ def _read_webhook_url():
 
 # Code version - /health aur camera page dono mein dikhta hai, taaki pata chale ki
 # Render par naya code chala hai ya purana (browser cache / purana deploy).
-CODE_VERSION = "2026-12-28.2"
+CODE_VERSION = "2026-12-28.3"
 
 BOT_TOKEN = _clean(os.environ.get("BOT_TOKEN"))
 WEBHOOK_URL = _read_webhook_url()  # optional, e.g. https://my-app.onrender.com

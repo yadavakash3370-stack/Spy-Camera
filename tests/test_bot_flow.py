@@ -5,6 +5,7 @@ End-to-end test (real Telegram ki jagah fake API server):
 - camera page, /upload, /status, /health
 """
 import base64
+import json
 import time
 
 import mock_telegram
@@ -18,6 +19,7 @@ os.environ["TELEGRAM_FILE_BASE_URL"] = BASE + "/file/bot"
 os.environ["BOT_TOKEN"] = "123456:TEST-TOKEN"
 os.environ["WEBHOOK_URL"] = "https://my-app.onrender.com"
 os.environ["BOT_WATCHDOG_INTERVAL"] = "0"   # tests deterministic (watchdog apna alag test)
+os.environ["SEND_RETRY_INTERVAL"] = "0"     # send retry loop tests mein banda
 os.environ.pop("DISABLE_BOT", None)
 os.environ.pop("RENDER_EXTERNAL_URL", None)
 
@@ -100,6 +102,13 @@ def test_camera_page_and_upload():
 
     # invalid link -> 404
     assert client.get("/cam/doesnotexist").status_code == 404
+
+    # page khulte hi ping (Render logs ke liye) - valid link par 200
+    ping = client.get(f"/ping/{uid}")
+    print('PING', ping.status_code, ping.get_json())
+    assert ping.status_code == 200 and ping.get_json()["ok"] is True, ping.get_json()
+    assert ping.get_json()["photo_count"] == 20
+    assert client.get("/ping/doesnotexist").status_code == 404
 
     # original photo (mock server file path se)
     # (fake file download ke liye mock /file route 200 non-image dega; sirf status check)
@@ -194,6 +203,9 @@ def test_api_and_health():
 
     h = client.get("/health").get_json()
     assert h["ok"] and h["bot"]["running"] and h["token_configured"] is True, h
+    # BOT_TOKEN kabhi /health mein nahi dikhna chahiye
+    assert "<token>" in h["bot"]["telegram_api_base_url"], h["bot"]
+    assert config.BOT_TOKEN not in json.dumps(h), "token /health mein leak ho raha hai"
     assert h["version"] == config.CODE_VERSION, h
 
     s = client.get("/api/stats").get_json()

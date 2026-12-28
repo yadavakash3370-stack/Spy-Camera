@@ -123,8 +123,25 @@ restart ke baad chalna** (`tests/test_links.py`: naya process + khaali memory, t
   (jaise `.../cam/<link>?debug=1`) — tab page ke neeche chhota black box khulta hai jisme dikhta hai:
   kitni photos capture hui, kaunsa chunk bheja gaya, server ka jawab, `/status` ka `completed/send_failed`
   aur error. Normal page par woh box nahi dikhta.
-- `/health` mein `version` dikhta hai (`2026-12-28.2`) — isse pata chalta hai ki Render par naya code
+- `/health` mein `version` dikhta hai (`2026-12-28.3`) — isse pata chalta hai ki Render par naya code
   chala hai ya purana (browser cache / purana deploy).
+
+## Photos na aayein to (logs se pata karo)
+
+Render → Logs mein ab yeh lines aati hain (link chhota karke likha hota hai):
+
+```
+📍 camera page khula: link=eyJ2Ijox… status=link_generated photos=0          <- page khula
+📥 upload link=eyJ2Ijox… part=0 photos=3 total=3 sending=False (browser se aaya)   <- chunk aaya
+📥 upload link=eyJ2Ijox… part=6 photos=2 total=20 sending=True
+✅ 20/20 photos sent for link …                                              <- Telegram pe gayi
+```
+
+- `📍` line aayi par `📥` nahi → browser se photos nahi aayi (camera permission / device / purana page).
+- Dono lines hi nahi → page khula hi nahi (purana cached page ya galat URL).
+- `📥` aayi par `✅` nahi → Telegram bhejne mein dikkat; `status` `send_failed` aur `/health` ka
+  `pending_sends` dekho, retry loop har 15s khud dobara koshish karta hai (max 5).
+- `SEND_RETRY_INTERVAL` (default 15, 0 = band) se retry loop control hota hai.
 
 ## Bot commands
 

@@ -235,6 +235,85 @@ def watchdog_status() -> dict:
     }
 
 
+# ============ PENDING SEND RETRY ============
+# Kabhi-kabhi photos server tak pahunch jati hain par Telegram pe bhejne wala thread fail ho jata
+# hai (bot us waqt ready nahi tha, network error, Telegram 5xx). Pehle woh photos hamesha ke liye
+# atak jati thin. Ab har 15s mein check hota hai aur un links ki photos dobara bhejne ki koshish
+# hoti hai (max 5 koshish, taaki loop na bane).
+
+SEND_RETRY_INTERVAL = int(os.environ.get("SEND_RETRY_INTERVAL") or "15")   # 0 = band
+MAX_SEND_ATTEMPTS = 5
+_send_retry_thread = None
+_send_retry_count = 0
+
+
+def _pending_sends():
+    """Woh links jinki photos aa gayi hain par Telegram pe nahi gayi."""
+    pending = []
+    with config.LINKS_LOCK:
+        for uid, data in config.LINKS.items():
+            if data.get("status") not in ("photos_received", "send_failed", "sending"):
+                continue
+            if not data.get("photos"):
+                continue
+            if data.get("send_attempts", 0) >= MAX_SEND_ATTEMPTS:
+                continue
+            pending.append((uid, data.get("status"), data.get("send_attempts", 0)))
+    return pending
+
+
+def _pending_send_tick() -> int:
+    """Ek baar dekho aur atki hui photos dobara bhejo. Returns: kitni retry shuru ki."""
+    global _send_retry_count
+    service = get_bot()
+    if service is None or not service.running:
+        return 0
+    started = 0
+    for uid, status, attempts in _pending_sends():
+        with config.LINKS_LOCK:
+            data = config.LINKS.get(uid)
+            if data is None:
+                continue
+            # 'sending' ho to thodi der do; stuck ho to (60s+) dobara try karo
+            if status == "sending" and data.get("send_started_at"):
+                try:
+                    age = (datetime.now() - datetime.fromisoformat(data["send_started_at"])).total_seconds()
+                except ValueError:
+                    age = 999
+                if age < 60:
+                    continue
+            data["send_attempts"] = attempts + 1
+            data["send_started"] = True
+            data["send_started_at"] = datetime.now().isoformat()
+            data["status"] = "sending"
+            config.mark_dirty(uid)
+        logger.warning("🔁 Photos dobara bhej raha hoon (link %s, koshish %d)", _short(uid), attempts + 1)
+        threading.Thread(target=send_photos_in_background, args=(uid,), daemon=True).start()
+        _send_retry_count += 1
+        started += 1
+    return started
+
+
+def _send_retry_loop():
+    while True:
+        try:
+            _pending_send_tick()
+        except Exception:  # noqa: BLE001
+            logger.exception("Pending send retry loop mein error")
+        time.sleep(max(5, SEND_RETRY_INTERVAL))
+
+
+def start_send_retry():
+    global _send_retry_thread
+    if SEND_RETRY_INTERVAL <= 0:
+        return
+    if _send_retry_thread is not None and _send_retry_thread.is_alive():
+        return
+    _send_retry_thread = threading.Thread(target=_send_retry_loop, name="send-retry", daemon=True)
+    _send_retry_thread.start()
+    logger.info("🔁 Photo send retry loop chalu (har %ss)", SEND_RETRY_INTERVAL)
+
+
 # ============ HELPERS ============
 
 @app.before_request
@@ -267,6 +346,12 @@ def _tick_watchdog_if_due():
         _watchdog_tick()
     except Exception:  # noqa: BLE001
         logger.exception("Watchdog tick (request) mein error")
+
+
+def _short(link_id) -> str:
+    """Log mein poora link na chhape - bas shuruaat."""
+    text = str(link_id or "")
+    return text[:12] + ("…" if len(text) > 12 else "")
 
 
 def _active_links_count() -> int:
@@ -423,6 +508,7 @@ def health():
         "link_store": config.storage_status(),
         "version": config.CODE_VERSION,
         "watchdog": watchdog_status(),
+        "pending_sends": [{"link": _short(uid), "status": st, "attempts": a} for uid, st, a in _pending_sends()],
         "link_expiry_minutes": config.LINK_EXPIRY_MINUTES,
         "runtime": config.render_runtime(),
         "server_time": datetime.now().isoformat(),
@@ -507,6 +593,34 @@ def _resolve_link(link_id):
     if data is None:
         return None, "invalid", None
     return data, None, None
+
+
+@app.route("/ping/<link_id>")
+@app.route("/webhook/ping/<link_id>")
+def camera_page_ping(link_id):
+    """
+    Camera page khulte hi yahan ek chhoti call karta hai. Isse Render logs mein pata chalta hai ki
+    page khula tha ya nahi (photos na aane par yahi sabse bada sawaal hota hai).
+    """
+    data, reason, info = _resolve_link(link_id)
+    if data is None:
+        logger.warning("📍 camera page khula par link %s hai (%s)", _short(link_id), reason)
+        return jsonify({"ok": False, "reason": reason, "version": config.CODE_VERSION}), (
+            410 if reason == "expired" else 404
+        )
+    uid = data.get("unique_id") or link_id
+    valid_until = config.hard_expiry(data)
+    logger.info(
+        "📍 camera page khula: link=%s status=%s photos=%d version=%s",
+        _short(uid), data.get("status"), len(data.get("photos") or []), config.CODE_VERSION,
+    )
+    return jsonify({
+        "ok": True,
+        "version": config.CODE_VERSION,
+        "photo_count": PHOTO_COUNT,
+        "status": data.get("status"),
+        "seconds_left": max(0, int((valid_until - datetime.now()).total_seconds())),
+    })
 
 
 @app.route("/cam/<link_id>")
@@ -604,6 +718,7 @@ def upload_photos():
 
         link, reason, _info = _resolve_link(link_id)
         if link is None:
+            logger.warning("📥 upload REJECT (%s) link=%s part=%s", reason, _short(link_id), part)
             if reason == "expired":
                 return jsonify({"error": "Link ka time khatam ho gaya. Telegram mein bot ko nayi photo bhejo."}), 410
             return jsonify({"error": "Link invalid hai (ya link adhoora copy hua). Bot ko nayi photo bhejo."}), 404
@@ -617,6 +732,7 @@ def upload_photos():
         service = get_bot()
         if service is None or not service.running:
             # Camera page is 503 par khud retry karta hai (bot jaagne mein 30-60s lag sakte hain)
+            logger.warning("📥 upload 503 (bot chal nahi raha) link=%s part=%s", _short(unique_id), part)
             ensure_bot_started()
             return jsonify({
                 "error": "Bot abhi Telegram se connected nahi hai, isliye photos nahi bheji ja sakin. "
@@ -660,9 +776,15 @@ def upload_photos():
             )
             if should_send:
                 link["send_started"] = True
+                link["send_started_at"] = datetime.now().isoformat()
+                link["send_attempts"] = link.get("send_attempts", 0) + 1
                 link["status"] = "sending"
             config.mark_dirty(unique_id)
 
+        logger.info(
+            "📥 upload link=%s part=%s photos=%d total=%d sending=%s (browser se aaya)",
+            _short(unique_id), part, len(photo_bytes), total, should_send,
+        )
         if should_send:
             # Photos background mein Telegram pe bhejo (browser ko wait nahi karwana)
             threading.Thread(
@@ -758,6 +880,7 @@ def api_stats():
 
 ensure_bot_started()
 start_watchdog()     # bot kisi bhi wajah se ruk jaye to khud wapas aata rahe
+start_send_retry()   # photos aa gayi par Telegram pe na gayi ho to dobara koshish hoti rahe
 
 
 if __name__ == "__main__":
